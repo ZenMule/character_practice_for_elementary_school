@@ -4,6 +4,7 @@ import { Deck, MasteryMap } from '../types';
 import {
   ALL_FINALS,
   ALL_INITIALS,
+  WHOLE_SYLLABLES,
   ZERO_INITIAL,
   analyzeEntryPinyin,
   buildFinalChoices,
@@ -25,6 +26,8 @@ interface PinyinSynthesizerProps {
 
 interface SlotCheckState {
   checked: boolean;
+  mode: 'parts' | 'whole';
+  wholeOk: boolean;
   initialOk: boolean;
   finalOk: boolean;
   toneOk: boolean;
@@ -37,6 +40,7 @@ export const PinyinSynthesizer: React.FC<PinyinSynthesizerProps> = ({
   onRecordResult,
 }) => {
   const [index, setIndex] = useState(0);
+  const [selectedWhole, setSelectedWhole] = useState<string | null>(null);
   const [selectedInitial, setSelectedInitial] = useState<string | null>(null);
   const [selectedFinal, setSelectedFinal] = useState<string | null>(null);
   const [selectedTone, setSelectedTone] = useState<number | null>(null);
@@ -63,6 +67,7 @@ export const PinyinSynthesizer: React.FC<PinyinSynthesizerProps> = ({
 
   // Reset selections when moving to a new character
   useEffect(() => {
+    setSelectedWhole(null);
     setSelectedInitial(null);
     setSelectedFinal(null);
     setSelectedTone(null);
@@ -84,27 +89,68 @@ export const PinyinSynthesizer: React.FC<PinyinSynthesizerProps> = ({
 
   const toneChoices: Array<1 | 2 | 3 | 4 | 5> = [1, 2, 3, 4, 5];
 
-  const livePreview = synthesizePinyinPreview(selectedInitial, selectedFinal, selectedTone);
+  const livePreview = synthesizePinyinPreview(
+    selectedInitial,
+    selectedFinal,
+    selectedTone,
+    selectedWhole
+  );
 
   const charMastery = mastery[entry.char]?.pinyinScore ?? 0;
 
   const evaluateSelection = (
+    nextWhole: string | null,
     nextInitial: string | null,
     nextFinal: string | null,
     nextTone: number | null
   ) => {
+    if (nextWhole !== null) {
+      if (nextTone === null) {
+        setCheckState(null);
+        return;
+      }
+      const wholeOk = analyzed.isWholeSyllable && nextWhole === analyzed.wholeSyllable;
+      const toneOk = nextTone === analyzed.tone;
+      const allOk = wholeOk && toneOk;
+
+      setCheckState({
+        checked: true,
+        mode: 'whole',
+        wholeOk,
+        initialOk: false,
+        finalOk: false,
+        toneOk,
+        allOk,
+      });
+
+      if (allOk) {
+        if (!hadMistakeOnCurrent) {
+          onRecordResult(entry.char, true);
+        }
+        setSparkTrigger((k) => k + 1);
+        speakChinese(entry.word);
+      } else if (!hadMistakeOnCurrent) {
+        onRecordResult(entry.char, false);
+        setHadMistakeOnCurrent(true);
+      }
+      return;
+    }
+
     if (nextInitial === null || nextFinal === null || nextTone === null) {
       setCheckState(null);
       return;
     }
 
-    const initialOk = nextInitial === analyzed.initial;
-    const finalOk = isFinalMatch(nextFinal, analyzed);
+    // Whole syllables (zhi/chi/shi/ri/zi/ci/si and er) cannot be decomposed into initial + final
+    const initialOk = !analyzed.isWholeSyllable && nextInitial === analyzed.initial;
+    const finalOk = !analyzed.isWholeSyllable && isFinalMatch(nextFinal, analyzed);
     const toneOk = nextTone === analyzed.tone;
     const allOk = initialOk && finalOk && toneOk;
 
     setCheckState({
       checked: true,
+      mode: 'parts',
+      wholeOk: false,
       initialOk,
       finalOk,
       toneOk,
@@ -123,22 +169,32 @@ export const PinyinSynthesizer: React.FC<PinyinSynthesizerProps> = ({
     }
   };
 
+  const handleSelectWhole = (syl: string) => {
+    if (checkState?.allOk) return;
+    setSelectedWhole(syl);
+    setSelectedInitial(null);
+    setSelectedFinal(null);
+    evaluateSelection(syl, null, null, selectedTone);
+  };
+
   const handleSelectInitial = (init: string) => {
     if (checkState?.allOk) return;
+    setSelectedWhole(null);
     setSelectedInitial(init);
-    evaluateSelection(init, selectedFinal, selectedTone);
+    evaluateSelection(null, init, selectedFinal, selectedTone);
   };
 
   const handleSelectFinal = (fin: string) => {
     if (checkState?.allOk) return;
+    setSelectedWhole(null);
     setSelectedFinal(fin);
-    evaluateSelection(selectedInitial, fin, selectedTone);
+    evaluateSelection(null, selectedInitial, fin, selectedTone);
   };
 
   const handleSelectTone = (tone: number) => {
     if (checkState?.allOk) return;
     setSelectedTone(tone);
-    evaluateSelection(selectedInitial, selectedFinal, tone);
+    evaluateSelection(selectedWhole, selectedInitial, selectedFinal, tone);
   };
 
   const handleNext = () => {
@@ -148,12 +204,64 @@ export const PinyinSynthesizer: React.FC<PinyinSynthesizerProps> = ({
   const diagnosticMessage = useMemo(() => {
     if (!checkState?.checked) return null;
     if (checkState.allOk) {
+      if (analyzed.isWholeSyllable) {
+        const wholeTip =
+          analyzed.wholeSyllable === 'er'
+            ? ' · 「er」是特殊音节，独立成音不分声韵！'
+            : ` · 「${analyzed.wholeSyllable}」是整体认读音节，直接整读不分声韵！`;
+        return {
+          tone: 'success' as const,
+          text: `锻造成功！${entry.word}（${analyzed.wordPinyins.join(' ')}）${wholeTip}`,
+        };
+      }
       const umlautTip = analyzed.hasUmlautRule
         ? ' · 小贴士：j、q、x、y 遇到 ü 要去掉两点！'
         : '';
       return {
         tone: 'success' as const,
         text: `锻造成功！${entry.word}（${analyzed.wordPinyins.join(' ')}）${umlautTip}`,
+      };
+    }
+
+    // Child chose a whole syllable, but target is actually decomposable
+    if (checkState.mode === 'whole' && !analyzed.isWholeSyllable) {
+      return {
+        tone: 'error' as const,
+        text: `「${entry.char}」不是整体认读音节，需要拆成「声母 + 韵母 + 声调」来拼哦！`,
+      };
+    }
+
+    // Target IS a whole syllable, but child tried to split it into initial + final
+    if (checkState.mode === 'parts' && analyzed.isWholeSyllable) {
+      if (analyzed.wholeSyllable === 'er') {
+        return {
+          tone: 'error' as const,
+          text: '提示：「er」是特殊音节，不分声母和韵母！请直接点选上方「整体认读 / 特殊音节」区的 er。',
+        };
+      }
+      return {
+        tone: 'error' as const,
+        text: '提示：这个字是整体认读音节（zhi/chi/shi/ri/zi/ci/si），不能拆成声母和韵母！请直接从上方「整体认读 / 特殊音节」区选择。',
+      };
+    }
+
+    // Both target and selection are whole-syllable mode
+    if (checkState.mode === 'whole') {
+      if (checkState.wholeOk && !checkState.toneOk) {
+        return {
+          tone: 'error' as const,
+          text: `整音节「${selectedWhole}」对了！再仔细听一下音高走势，调整声调吧（也要留意是不是轻声哦）。`,
+        };
+      }
+      if (!checkState.wholeOk && checkState.toneOk) {
+        return {
+          tone: 'error' as const,
+          text: '声调对了！再检查一下整体音节（注意平舌 zi/ci/si 与翘舌 zhi/chi/shi/ri 的区别）。',
+        };
+      }
+      return {
+        tone: 'error' as const,
+        text: '就差一点点！再检查标红的整体音节和声调吧。',
       };
     }
 
@@ -185,7 +293,7 @@ export const PinyinSynthesizer: React.FC<PinyinSynthesizerProps> = ({
       tone: 'error' as const,
       text: `就差一点点！再检查标红的${wrongParts.join('和')}吧。`,
     };
-  }, [checkState, analyzed, entry.word]);
+  }, [checkState, analyzed, entry.word, entry.char, selectedWhole]);
 
   const wordChars = Array.from(analyzed.word);
 
@@ -303,6 +411,7 @@ export const PinyinSynthesizer: React.FC<PinyinSynthesizerProps> = ({
             <button
               type="button"
               onClick={() => {
+                setSelectedWhole(null);
                 setSelectedInitial(null);
                 setSelectedFinal(null);
                 setSelectedTone(null);
@@ -315,59 +424,85 @@ export const PinyinSynthesizer: React.FC<PinyinSynthesizerProps> = ({
             </button>
           </div>
 
-          {/* Three visual slots + Live preview */}
+          {/* Visual slots ([Initial] + [Final] OR [Whole Syllable]) + [Tone] */}
           <div className="my-3 grid grid-cols-3 gap-2.5 sm:gap-3">
-            {/* Slot 1: Initial */}
-            <div
-              className={`flex flex-col items-center justify-center rounded-2xl border-2 px-2 py-3 transition ${
-                checkState?.checked
-                  ? checkState.initialOk
-                    ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
-                    : 'border-rose-500 bg-rose-50 text-rose-900'
-                  : selectedInitial
-                  ? 'border-indigo-400 bg-indigo-50/60 text-indigo-950'
-                  : 'border-dashed border-stone-300 bg-stone-50 text-slate-400'
-              }`}
-            >
-              <span className="text-[11px] font-semibold uppercase tracking-wider opacity-75">
-                1. 声母
-              </span>
-              <span className="mt-1 font-mono text-2xl font-bold sm:text-3xl">
-                {selectedInitial === ZERO_INITIAL
-                  ? '∅ (零)'
-                  : selectedInitial ?? '—'}
-              </span>
-              {checkState?.checked && (
-                <span className="mt-0.5 text-xs font-bold">
-                  {checkState.initialOk ? '✓ 正确' : '✗ 重试'}
+            {selectedWhole ? (
+              <div
+                className={`col-span-2 flex flex-col items-center justify-center rounded-2xl border-2 px-3 py-3 transition ${
+                  checkState?.checked
+                    ? checkState.wholeOk
+                      ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
+                      : 'border-rose-500 bg-rose-50 text-rose-900'
+                    : 'border-violet-400 bg-violet-50/70 text-violet-950'
+                }`}
+              >
+                <span className="text-[11px] font-semibold tracking-wider opacity-75">
+                  {selectedWhole === 'er' ? '特殊音节（不分声韵）' : '整体认读音节（不分声韵）'}
                 </span>
-              )}
-            </div>
+                <span className="mt-1 font-mono text-2xl font-bold sm:text-3xl">
+                  {selectedWhole}
+                </span>
+                {checkState?.checked && (
+                  <span className="mt-0.5 text-xs font-bold">
+                    {checkState.wholeOk ? '✓ 正确' : '✗ 重试'}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <>
+                {/* Slot 1: Initial */}
+                <div
+                  className={`flex flex-col items-center justify-center rounded-2xl border-2 px-2 py-3 transition ${
+                    checkState?.checked
+                      ? checkState.initialOk
+                        ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
+                        : 'border-rose-500 bg-rose-50 text-rose-900'
+                      : selectedInitial
+                      ? 'border-indigo-400 bg-indigo-50/60 text-indigo-950'
+                      : 'border-dashed border-stone-300 bg-stone-50 text-slate-400'
+                  }`}
+                >
+                  <span className="text-[11px] font-semibold uppercase tracking-wider opacity-75">
+                    1. 声母
+                  </span>
+                  <span className="mt-1 font-mono text-2xl font-bold sm:text-3xl">
+                    {selectedInitial === ZERO_INITIAL
+                      ? '∅ (零)'
+                      : selectedInitial ?? '—'}
+                  </span>
+                  {checkState?.checked && (
+                    <span className="mt-0.5 text-xs font-bold">
+                      {checkState.initialOk ? '✓ 正确' : '✗ 重试'}
+                    </span>
+                  )}
+                </div>
 
-            {/* Slot 2: Final */}
-            <div
-              className={`flex flex-col items-center justify-center rounded-2xl border-2 px-2 py-3 transition ${
-                checkState?.checked
-                  ? checkState.finalOk
-                    ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
-                    : 'border-rose-500 bg-rose-50 text-rose-900'
-                  : selectedFinal
-                  ? 'border-amber-400 bg-amber-50/60 text-amber-950'
-                  : 'border-dashed border-stone-300 bg-stone-50 text-slate-400'
-              }`}
-            >
-              <span className="text-[11px] font-semibold uppercase tracking-wider opacity-75">
-                2. 韵母
-              </span>
-              <span className="mt-1 font-mono text-2xl font-bold sm:text-3xl">
-                {selectedFinal ?? '—'}
-              </span>
-              {checkState?.checked && (
-                <span className="mt-0.5 text-xs font-bold">
-                  {checkState.finalOk ? '✓ 正确' : '✗ 重试'}
-                </span>
-              )}
-            </div>
+                {/* Slot 2: Final */}
+                <div
+                  className={`flex flex-col items-center justify-center rounded-2xl border-2 px-2 py-3 transition ${
+                    checkState?.checked
+                      ? checkState.finalOk
+                        ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
+                        : 'border-rose-500 bg-rose-50 text-rose-900'
+                      : selectedFinal
+                      ? 'border-amber-400 bg-amber-50/60 text-amber-950'
+                      : 'border-dashed border-stone-300 bg-stone-50 text-slate-400'
+                  }`}
+                >
+                  <span className="text-[11px] font-semibold uppercase tracking-wider opacity-75">
+                    2. 韵母
+                  </span>
+                  <span className="mt-1 font-mono text-2xl font-bold sm:text-3xl">
+                    {selectedFinal ?? '—'}
+                  </span>
+                  {checkState?.checked && (
+                    <span className="mt-0.5 text-xs font-bold">
+                      {checkState.finalOk ? '✓ 正确' : '✗ 重试'}
+                    </span>
+                  )}
+                </div>
+              </>
+            )}
 
             {/* Slot 3: Tone */}
             <div
@@ -426,7 +561,9 @@ export const PinyinSynthesizer: React.FC<PinyinSynthesizerProps> = ({
               <div className="inline-flex min-h-[50px] items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50 px-4 py-2 text-xs font-bold text-slate-500">
                 {checkState?.checked
                   ? '点选下方部件修正标红项'
-                  : '选齐声母、韵母、声调自动验证'}
+                  : selectedWhole
+                  ? '再选声调即可自动验证'
+                  : '选齐声母、韵母、声调（或整音节 + 声调）自动验证'}
               </div>
             )}
           </div>
@@ -452,11 +589,13 @@ export const PinyinSynthesizer: React.FC<PinyinSynthesizerProps> = ({
         </div>
       </div>
 
-      {/* Selection Trays: Initials, Finals, and Visual Pitch Contour Tones */}
+      {/* Selection Trays: Whole Syllables, Initials, Finals, and Visual Pitch Contour Tones */}
       <div className="forge-card rounded-3xl border-2 border-slate-200 bg-white p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <p className="text-sm font-semibold text-slate-700">
-            点选下方部件，拼出 <span className="font-bold text-slate-900">声母 + 韵母 + 声调</span>
+            点选 <span className="font-bold text-slate-900">声母 + 韵母</span> 或{' '}
+            <span className="font-bold text-violet-700">整体认读 / 特殊音节</span>，再选{' '}
+            <span className="font-bold text-teal-700">声调</span>
           </p>
           <button
             type="button"
@@ -470,6 +609,46 @@ export const PinyinSynthesizer: React.FC<PinyinSynthesizerProps> = ({
             <Grid2X2 className="h-4 w-4" />
             <span>{showFullChart ? '精选对比' : '完整声韵表'}</span>
           </button>
+        </div>
+
+        {/* Whole-Recognition & Special Syllables Bank (Always visible — no answer leakage) */}
+        <div className="mb-5 rounded-2xl border border-violet-200/80 bg-violet-50/50 p-3.5">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-1">
+            <span className="text-xs font-bold tracking-wider text-violet-800">
+              整体认读 / 特殊音节（不分声母、韵母）
+            </span>
+            <span className="text-[11px] font-medium text-violet-600">
+              直接点选整音节 + 声调
+            </span>
+          </div>
+          <div className="grid grid-cols-4 gap-2 sm:grid-cols-8">
+            {WHOLE_SYLLABLES.map((syl) => {
+              const isSelected = selectedWhole === syl;
+              const isWrongChecked =
+                isSelected && checkState?.checked && !checkState.wholeOk;
+              const isRightChecked =
+                isSelected && checkState?.checked && checkState.wholeOk;
+
+              return (
+                <button
+                  key={syl}
+                  type="button"
+                  onClick={() => handleSelectWhole(syl)}
+                  className={`forge-btn flex min-h-[50px] items-center justify-center rounded-xl border-2 border-b-4 font-mono text-base font-black cursor-pointer ${
+                    isRightChecked
+                      ? 'border-emerald-700 bg-emerald-500 text-white shadow-sm'
+                      : isWrongChecked
+                      ? 'border-rose-700 bg-rose-500 text-white'
+                      : isSelected
+                      ? 'border-violet-800 bg-violet-600 text-white shadow-sm'
+                      : 'border-violet-200 border-b-violet-300 bg-white text-violet-950 hover:border-violet-400 hover:bg-violet-100/70'
+                  }`}
+                >
+                  {syl}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">

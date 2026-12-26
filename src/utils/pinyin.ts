@@ -211,6 +211,19 @@ customPinyin({
 export const ZERO_INITIAL = '∅';
 
 /**
+ * Indivisible syllables that do NOT consist of an initial (声母) + final (韵母):
+ * - The 7 apical-vowel whole-recognition syllables (整体认读音节): zhi, chi, shi, ri, zi, ci, si
+ * - The special retroflex syllable (特殊音节): er
+ */
+export const WHOLE_SYLLABLES: readonly string[] = [
+  'zhi', 'chi', 'shi', 'ri',
+  'zi', 'ci', 'si',
+  'er',
+];
+
+const WHOLE_SYLLABLE_SET = new Set<string>(WHOLE_SYLLABLES);
+
+/**
  * The 21 true Mandarin initials (声母) plus zero-initial (∅ 零声母).
  * Per 《汉语拼音方案》, y and w are orthographic glide markers, not initials.
  */
@@ -226,7 +239,7 @@ export const ALL_INITIALS: string[] = [
 
 export const ALL_FINALS: string[] = [
   'a', 'o', 'e', 'i', 'u', 'ü',
-  'ai', 'ei', 'ui', 'ao', 'ou', 'iu', 'ie', 'üe', 'er',
+  'ai', 'ei', 'ui', 'ao', 'ou', 'iu', 'ie', 'üe',
   'an', 'en', 'in', 'un', 'ün',
   'ang', 'eng', 'ing', 'ong',
   'ia', 'iao', 'ian', 'iang', 'iong',
@@ -301,9 +314,11 @@ export interface AnalyzedPinyin {
   wordPinyins: string[];
   marked: string;
   plain: string;
-  initial: string; // '∅' for zero-initial syllables like àn, ér
-  surfaceFinal: string; // e.g. 'ue' in xue, 'ü' in lü
-  underlyingFinal: string; // e.g. 'üe' in xue, 'ü' in lü
+  isWholeSyllable: boolean; // true for zhi/chi/shi/ri/zi/ci/si and special syllable er
+  wholeSyllable: string | null; // e.g. 'zhi', 'zi', 'er', or null if decomposable
+  initial: string; // '' for whole syllables; '∅' for zero-initial syllables like àn, yu, wan
+  surfaceFinal: string; // '' for whole syllables; e.g. 'üe' in xue, 'ü' in lü
+  underlyingFinal: string; // '' for whole syllables; e.g. 'üe' in xue, 'ü' in lü
   tone: 1 | 2 | 3 | 4 | 5;
   keyboardCanonical: string; // e.g. 'qing1', 'lv4', 'xue3'
   acceptedTypingInputs: string[];
@@ -346,7 +361,7 @@ const INITIAL_CONFUSIONS: Record<string, string[]> = {
 const FINAL_CONFUSIONS: Record<string, string[]> = {
   a: ['ai', 'ao', 'an', 'ia', 'ua', 'e'],
   o: ['uo', 'ou', 'ao', 'e', 'ong', 'u'],
-  e: ['o', 'ei', 'ie', 'en', 'er', 'a'],
+  e: ['o', 'ei', 'ie', 'en', 'eng', 'a'],
   i: ['ü', 'u', 'ei', 'ie', 'in', 'ui'],
   u: ['ü', 'ou', 'uo', 'ui', 'un', 'i'],
   ü: ['u', 'i', 'ui', 'üe', 'ün', 'iu'],
@@ -359,7 +374,6 @@ const FINAL_CONFUSIONS: Record<string, string[]> = {
   ie: ['ei', 'üe', 'ia', 'iu', 'ian', 'e'],
   ue: ['ie', 'uo', 'ui', 'uan', 'un', 'ei'],
   üe: ['ie', 'uo', 'ui', 'ü', 'ün', 'ei'],
-  er: ['e', 'en', 'ei', 'an', 'ai', 'r'].filter((x) => x !== 'r'),
   an: ['ang', 'en', 'uan', 'ian', 'ai', 'ao'],
   en: ['eng', 'in', 'an', 'un', 'ei', 'ing'],
   in: ['ing', 'en', 'eng', 'ian', 'un', 'i'],
@@ -435,8 +449,15 @@ export function applyToneToSyllable(plainSyllable: string, tone: number): string
 export function synthesizePinyinPreview(
   initial: string | null,
   final: string | null,
-  tone: number | null
+  tone: number | null,
+  wholeSyllable: string | null = null
 ): string {
+  if (wholeSyllable) {
+    if (tone && tone >= 1 && tone <= 4) {
+      return applyToneToSyllable(wholeSyllable, tone);
+    }
+    return wholeSyllable;
+  }
   if (!initial && !final) return '···';
   const isZero = initial === ZERO_INITIAL;
   const onset = !initial || isZero ? '' : initial;
@@ -545,22 +566,29 @@ export function analyzeEntryPinyin(
   const plain = plainItem?.pinyin || targetChar;
   const rawInitial = plainItem?.initial ?? '';
 
-  // Treat y and w as orthographic zero-initial markers (零声母), not true initials (声母)
-  const isZeroInitial = rawInitial === '' || rawInitial === 'y' || rawInitial === 'w';
-  const initial = isZeroInitial ? ZERO_INITIAL : rawInitial;
+  const isWholeSyllable = WHOLE_SYLLABLE_SET.has(plain);
+  const wholeSyllable = isWholeSyllable ? plain : null;
 
-  let surfaceFinal: string;
-  let underlyingFinal: string;
-  if (isZeroInitial) {
-    const mappedFinal = ZERO_INITIAL_SYLLABLE_TO_FINAL[plain] ?? plain;
-    surfaceFinal = mappedFinal;
-    underlyingFinal = mappedFinal;
-  } else {
-    surfaceFinal = plain.slice(rawInitial.length);
-    underlyingFinal = plainItem?.final || surfaceFinal;
-    // Normalize j/q/x + u/ue/uan/un to their true ü-series finals for consistency in the tray
-    if (['j', 'q', 'x'].includes(rawInitial) && underlyingFinal.startsWith('ü')) {
-      surfaceFinal = underlyingFinal;
+  let initial = '';
+  let surfaceFinal = '';
+  let underlyingFinal = '';
+
+  if (!isWholeSyllable) {
+    // Treat y and w as orthographic zero-initial markers (零声母), not true initials (声母)
+    const isZeroInitial = rawInitial === '' || rawInitial === 'y' || rawInitial === 'w';
+    initial = isZeroInitial ? ZERO_INITIAL : rawInitial;
+
+    if (isZeroInitial) {
+      const mappedFinal = ZERO_INITIAL_SYLLABLE_TO_FINAL[plain] ?? plain;
+      surfaceFinal = mappedFinal;
+      underlyingFinal = mappedFinal;
+    } else {
+      surfaceFinal = plain.slice(rawInitial.length);
+      underlyingFinal = plainItem?.final || surfaceFinal;
+      // Normalize j/q/x + u/ue/uan/un to their true ü-series finals for consistency in the tray
+      if (['j', 'q', 'x'].includes(rawInitial) && underlyingFinal.startsWith('ü')) {
+        surfaceFinal = underlyingFinal;
+      }
     }
   }
 
@@ -595,6 +623,8 @@ export function analyzeEntryPinyin(
     wordPinyins: markedAll.map((item) => item.pinyin),
     marked,
     plain,
+    isWholeSyllable,
+    wholeSyllable,
     initial,
     surfaceFinal,
     underlyingFinal,
@@ -613,7 +643,7 @@ export function isFinalMatch(
   selectedFinal: string | null,
   target: AnalyzedPinyin
 ): boolean {
-  if (!selectedFinal) return false;
+  if (!selectedFinal || target.isWholeSyllable) return false;
   if (selectedFinal === target.surfaceFinal || selectedFinal === target.underlyingFinal) {
     return true;
   }
@@ -644,16 +674,25 @@ function deterministicShuffle<T>(arr: T[], seedStr: string): T[] {
 /**
  * Builds a focused 10-button choice bank of Initials containing the target initial
  * plus its closest phonological confusion pairs.
+ * When targetInitial is '' (for whole syllables), builds a plausible distractor set.
  */
 export function buildInitialChoices(targetInitial: string, seed: string, count = 10): string[] {
-  const set = new Set<string>([targetInitial]);
-  const confusions = INITIAL_CONFUSIONS[targetInitial] ?? [];
-  for (const c of confusions) {
-    if (set.size >= count) break;
-    set.add(c);
+  const set = new Set<string>();
+  if (targetInitial) {
+    set.add(targetInitial);
+    const confusions = INITIAL_CONFUSIONS[targetInitial] ?? [];
+    for (const c of confusions) {
+      if (set.size >= count) break;
+      set.add(c);
+    }
+  } else {
+    for (const d of ['zh', 'ch', 'sh', 'r', 'z', 'c', 's', 'j', 'q', ZERO_INITIAL]) {
+      if (set.size >= count) break;
+      set.add(d);
+    }
   }
   for (const fallback of ALL_INITIALS) {
-    if (fallback === ZERO_INITIAL && targetInitial !== ZERO_INITIAL) continue;
+    if (fallback === ZERO_INITIAL && targetInitial !== ZERO_INITIAL && targetInitial !== '') continue;
     if (set.size >= count) break;
     set.add(fallback);
   }
@@ -663,14 +702,23 @@ export function buildInitialChoices(targetInitial: string, seed: string, count =
 /**
  * Builds a focused 10-button choice bank of Finals containing the target surface final
  * plus its closest phonological confusion pairs (e.g. in vs ing, u vs ü, iu vs ui).
+ * When targetSurfaceFinal is '' (for whole syllables), builds a plausible distractor set.
  */
 export function buildFinalChoices(targetSurfaceFinal: string, seed: string, count = 10): string[] {
-  const set = new Set<string>([targetSurfaceFinal]);
-  const confusions = FINAL_CONFUSIONS[targetSurfaceFinal] ?? [];
-  for (const c of confusions) {
-    if (c === 'ue') continue;
-    if (set.size >= count) break;
-    set.add(c);
+  const set = new Set<string>();
+  if (targetSurfaceFinal) {
+    set.add(targetSurfaceFinal);
+    const confusions = FINAL_CONFUSIONS[targetSurfaceFinal] ?? [];
+    for (const c of confusions) {
+      if (c === 'ue' || c === 'er') continue;
+      if (set.size >= count) break;
+      set.add(c);
+    }
+  } else {
+    for (const d of ['i', 'e', 'ei', 'ie', 'u', 'ü', 'in', 'ing', 'en', 'eng']) {
+      if (set.size >= count) break;
+      set.add(d);
+    }
   }
   const commonPool = ['a', 'e', 'i', 'u', 'ü', 'ai', 'ei', 'ui', 'ao', 'ou', 'iu', 'ie', 'an', 'en', 'in', 'ang', 'eng', 'ing', 'uo', 'uan'];
   for (const fallback of commonPool) {

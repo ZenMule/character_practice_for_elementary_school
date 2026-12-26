@@ -637,7 +637,12 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
                                   {pinyin.marked} ({pinyin.keyboardCanonical})
                                 </span>
                                 <span className="text-[11px] text-slate-500">
-                                  {pinyin.initial} + {pinyin.surfaceFinal} · {entry.layout}
+                                  {pinyin.isWholeSyllable
+                                    ? pinyin.wholeSyllable === 'er'
+                                      ? '特殊音节 er'
+                                      : `整体认读 ${pinyin.wholeSyllable}`
+                                    : `${pinyin.initial} + ${pinyin.surfaceFinal}`}{' '}
+                                  · {entry.layout}
                                 </span>
                               </div>
                             </div>
