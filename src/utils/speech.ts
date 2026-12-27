@@ -95,10 +95,10 @@ if (typeof window !== 'undefined') {
 }
 
 /**
- * Scores a browser SpeechSynthesisVoice.
- * Strongly prefers LOCAL on-device Mainland Mandarin voices (`localService: true`)
- * because remote/cloud voices (like Chrome's "Google 普通话") frequently hang or
- * fail silently in mainland China and offline.
+ * Scores a browser SpeechSynthesisVoice for Mandarin tone naturalness.
+ * Prefers Neural / Natural / Premium / Enhanced / Siri voices over robotic Compact voices.
+ * (The 900ms watchdog in speakUtteranceInternal automatically falls back to a local voice
+ * if an online/cloud voice is unavailable offline.)
  */
 function scoreVoice(voice: SpeechSynthesisVoice): number {
   const lang = voice.lang.toLowerCase();
@@ -115,33 +115,34 @@ function scoreVoice(voice: SpeechSynthesisVoice): number {
     return -1;
   }
 
-  // Strongly prefer reliable on-device local voices over remote cloud voices
+  // Strongly prefer neural / natural / enhanced / Siri voices for authentic Mandarin tones
+  if (name.includes('neural') || name.includes('natural')) score += 110;
+  if (name.includes('xiaoxiao') || name.includes('xiaoyi') || name.includes('yunxi')) score += 95;
+  if (name.includes('premium') || name.includes('enhanced')) score += 85;
+  if (name.includes('siri')) score += 80;
+  if (name.includes('google') && name.includes('普通话')) score += 65;
+
+  // Prefer on-device voices among equal-tier voices, but do not bury neural voices under compact ones
   if (voice.localService) {
-    score += 120;
-  } else {
-    score -= 80;
+    score += 30;
   }
 
-  // Prefer higher-quality local voices when available
-  if (name.includes('premium')) score += 50;
-  if (name.includes('enhanced')) score += 45;
-  if (name.includes('natural')) score += 35;
-  if (name.includes('neural')) score += 35;
-  if (name.includes('tingting') || name.includes('ting-ting')) score += 25;
   if (
+    name.includes('tingting') ||
+    name.includes('ting-ting') ||
     name.includes('yushu') ||
     name.includes('yu-shu') ||
     name.includes('lili') ||
     name.includes('li-mu') ||
     name.includes('huihui') ||
     name.includes('yaoyao') ||
-    name.includes('kangkang') ||
-    name.includes('xiaoxiao') ||
-    name.includes('yunxi')
+    name.includes('kangkang')
   ) {
-    score += 15;
+    score += 20;
   }
-  if (name.includes('compact')) score -= 25;
+
+  // Heavily penalize robotic low-bitrate compact voices
+  if (name.includes('compact')) score -= 60;
 
   return score;
 }
@@ -363,7 +364,7 @@ function speakUtteranceInternal(
 
 export function speakWithWebSpeech(
   text: string,
-  rate = 0.9,
+  rate = 1.0,
   overrideVoiceURI?: string
 ): boolean {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
@@ -449,13 +450,13 @@ async function loadDecodedClip(ctx: AudioContext, clipUrl: string): Promise<Audi
 function playDecodedBuffer(
   ctx: AudioContext,
   buffer: AudioBuffer,
-  rate: number,
   token: number
 ): void {
   if (token !== playbackToken) return;
   const source = ctx.createBufferSource();
   source.buffer = buffer;
-  source.playbackRate.value = rate < 0.85 ? 0.9 : 1.0;
+  // Always keep Web Audio playbackRate at 1.0 so pitch & Mandarin tone contours are never warped!
+  source.playbackRate.value = 1.0;
   source.connect(ctx.destination);
   source.onended = () => {
     if (activeBufferSource === source) {
@@ -481,10 +482,18 @@ function playViaFallbackAudioElement(
       sharedAudioEl = new Audio();
       sharedAudioEl.preload = 'auto';
     }
-    const el = sharedAudioEl;
+    const el = sharedAudioEl as HTMLAudioElement & {
+      preservesPitch?: boolean;
+      webkitPreservesPitch?: boolean;
+      mozPreservesPitch?: boolean;
+    };
     el.pause();
     el.src = clipUrl;
-    el.playbackRate = rate < 0.85 ? 0.9 : 1.0;
+    // Preserve vocal pitch when slowed down so Mandarin tone contours remain authentic
+    el.preservesPitch = true;
+    el.webkitPreservesPitch = true;
+    el.mozPreservesPitch = true;
+    el.playbackRate = rate < 0.95 ? Math.max(0.82, rate) : 1.0;
     const playPromise = el.play();
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch(() => {
@@ -501,11 +510,11 @@ function playViaFallbackAudioElement(
 }
 
 /**
- * Plays Mandarin audio using pre-generated neural MP3 clips via Web Audio API first
- * (immune to iOS Safari <audio> Range/SW issues and zero latency once cached),
- * falling back cleanly to a shared <audio> element or local Web Speech voice.
+ * Plays Mandarin audio using pre-generated neural MP3 clips via Web Audio API at natural 1.0x
+ * speed (zero latency, accurate pitch), using pitch-preserving <audio> when slow playback is
+ * requested, and falling back cleanly to the best available Web Speech voice.
  */
-export function speakChinese(text: string, rate = 0.9): boolean {
+export function speakChinese(text: string, rate = 1.0): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
 
@@ -518,6 +527,13 @@ export function speakChinese(text: string, rate = 0.9): boolean {
     const token = ++playbackToken;
     stopCurrentPlayback();
 
+    // For intentionally slowed playback (e.g. "慢读"), use HTMLAudioElement with preservesPitch=true
+    // because Web Audio AudioBufferSourceNode.playbackRate shifts pitch and distorts Mandarin tones.
+    if (rate < 0.95) {
+      playViaFallbackAudioElement(clipUrl, trimmed, rate, token);
+      return true;
+    }
+
     const ctx = getAudioContext();
     if (ctx) {
       // Resume synchronously inside the user gesture before any await
@@ -527,7 +543,7 @@ export function speakChinese(text: string, rate = 0.9): boolean {
       const cached = decodedBufferCache.get(clipUrl);
       if (cached && ctx.state === 'running') {
         try {
-          playDecodedBuffer(ctx, cached, rate, token);
+          playDecodedBuffer(ctx, cached, token);
           return true;
         } catch {
           // Fall through to async path
@@ -538,9 +554,9 @@ export function speakChinese(text: string, rate = 0.9): boolean {
         .then(([, decoded]) => {
           if (token !== playbackToken) return;
           if (ctx.state === 'suspended') {
-            return ctx.resume().then(() => playDecodedBuffer(ctx, decoded, rate, token));
+            return ctx.resume().then(() => playDecodedBuffer(ctx, decoded, token));
           }
-          playDecodedBuffer(ctx, decoded, rate, token);
+          playDecodedBuffer(ctx, decoded, token);
         })
         .catch(() => {
           if (token === playbackToken) {
