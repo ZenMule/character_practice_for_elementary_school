@@ -1,5 +1,5 @@
-import React, { useCallback, useMemo, useState } from 'react';
-import { Sliders, Keyboard, Layers, Brush } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Sliders, Keyboard, Layers, Brush, CalendarCheck2, Clock, RefreshCw } from 'lucide-react';
 import { STARTER_DECKS } from './data/decks';
 import {
   CurriculumListMode,
@@ -7,8 +7,10 @@ import {
   SemesterId,
   buildElementaryDeck,
 } from './data/gradeWriting';
-import { Deck, QuestTab, UserProgress } from './types';
+import { DailyPlanState, Deck, MistakeCategory, QuestTab, UserProgress } from './types';
 import {
+  addTodayActiveSeconds,
+  appendMistakeRecord,
   loadActiveDeckId,
   loadCustomDecks,
   loadProgress,
@@ -18,6 +20,15 @@ import {
   saveProgress,
   updateCharMastery,
 } from './utils/storage';
+import {
+  buildDailyScopedDeck,
+  computeDailyCheckInStreak,
+  generateBalancedDailyPlan,
+  loadStoredDailyPlan,
+  saveStoredDailyPlan,
+} from './utils/dailyPlan';
+import { getTodayDateString } from './utils/mistakes';
+import { playTileTap } from './utils/soundEffects';
 import { Header } from './components/Header';
 import { PinyinSynthesizer } from './components/PinyinSynthesizer';
 import { PinyinTypingQuest } from './components/PinyinTypingQuest';
@@ -25,34 +36,49 @@ import { ComponentForge } from './components/ComponentForge';
 import { WritingDojo } from './components/WritingDojo';
 import { ParentDashboard } from './components/ParentDashboard';
 
+export interface MistakeEventInput {
+  char: string;
+  word: string;
+  targetPinyin: string;
+  mode: QuestTab;
+  category: MistakeCategory;
+  expected: string;
+  actual: string;
+}
+
 const QUEST_TABS: Array<{
   id: QuestTab;
+  emoji: string;
   title: string;
   zhTitle: string;
   icon: React.FC<{ className?: string }>;
 }> = [
   {
     id: 'synthesizer',
-    title: '声母 + 韵母 + 声调',
-    zhTitle: '拼音合成',
+    emoji: '🧩',
+    title: '点选拼拼音',
+    zhTitle: '选拼音',
     icon: Sliders,
   },
   {
     id: 'typing',
-    title: '连击 · 60秒冲刺',
-    zhTitle: '键盘闯关',
+    emoji: '⌨️',
+    title: '键盘打拼音',
+    zhTitle: '打拼音',
     icon: Keyboard,
   },
   {
     id: 'forge',
-    title: '偏旁结构拼装',
-    zhTitle: '偏旁锻造',
+    emoji: '🧱',
+    title: '拼偏旁部首',
+    zhTitle: '拼汉字',
     icon: Layers,
   },
   {
     id: 'dojo',
-    title: '描红 · 隐廓 · 默写',
-    zhTitle: '三阶习字',
+    emoji: '✏️',
+    title: '跟着学写字',
+    zhTitle: '学写字',
     icon: Brush,
   },
 ];
@@ -80,8 +106,8 @@ function loadSelectedSemesters(): SemesterId[] {
 }
 
 function loadCurriculumMode(): CurriculumListMode {
-  if (typeof window === 'undefined') return 'write';
-  return window.localStorage.getItem(CURRICULUM_MODE_KEY) === 'read' ? 'read' : 'write';
+  // Default tab is 'synthesizer', which automatically uses 识字表 ('read')
+  return 'read';
 }
 
 export function App() {
@@ -108,10 +134,84 @@ export function App() {
     [selectedSemesters, curriculumMode]
   );
 
-  const activeDeck = useMemo(() => {
+  // Full source deck (e.g. Grade 1A 100 chars)
+  const sourceDeck = useMemo(() => {
     if (scopeKind === 'grade') return elementaryDeck;
     return allDecks.find((d) => d.id === activeDeckId) ?? allDecks[0];
   }, [scopeKind, elementaryDeck, allDecks, activeDeckId]);
+
+  // Balanced 10-15 minute daily study plan (cached per sourceDeckId so 识字表 & 写字表 keep separate lists)
+  const [dailyPlan, setDailyPlan] = useState<DailyPlanState>(() => {
+    const stored = loadStoredDailyPlan(sourceDeck.id);
+    const today = getTodayDateString();
+    const initialProgress = loadProgress();
+    if (
+      stored &&
+      stored.date === today &&
+      stored.sourceDeckId === sourceDeck.id &&
+      stored.targetCount === Math.min(initialProgress.dailyGoalChars, sourceDeck.entries.length)
+    ) {
+      return stored;
+    }
+    const fresh = generateBalancedDailyPlan({
+      deck: sourceDeck,
+      mastery: initialProgress.mastery,
+      mistakes: initialProgress.mistakes,
+      targetCount: initialProgress.dailyGoalChars,
+    });
+    saveStoredDailyPlan(fresh);
+    return fresh;
+  });
+
+  // Restore or generate today's balanced slice whenever sourceDeck (including auto 识字表/写字表 switch) or goal changes
+  useEffect(() => {
+    const today = getTodayDateString();
+    const expectedCount = Math.min(progress.dailyGoalChars, sourceDeck.entries.length);
+    if (
+      dailyPlan.date === today &&
+      dailyPlan.sourceDeckId === sourceDeck.id &&
+      dailyPlan.targetCount === expectedCount
+    ) {
+      return;
+    }
+    const stored = loadStoredDailyPlan(sourceDeck.id);
+    if (
+      stored &&
+      stored.date === today &&
+      stored.sourceDeckId === sourceDeck.id &&
+      stored.targetCount === expectedCount
+    ) {
+      setDailyPlan(stored);
+      return;
+    }
+    const fresh = generateBalancedDailyPlan({
+      deck: sourceDeck,
+      mastery: progress.mastery,
+      mistakes: progress.mistakes,
+      targetCount: progress.dailyGoalChars,
+    });
+    setDailyPlan(fresh);
+    saveStoredDailyPlan(fresh);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceDeck.id, progress.dailyGoalChars]);
+
+  const dailyDeck = useMemo(
+    () => buildDailyScopedDeck(sourceDeck, dailyPlan),
+    [sourceDeck, dailyPlan]
+  );
+
+  // Active study timer: ticks every 15 seconds while the tab is visible and parent drawer is closed
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (document.visibilityState !== 'visible' || parentOpen) return;
+      setProgress((prev) => {
+        const next = addTodayActiveSeconds(prev, 15);
+        saveProgress(next);
+        return next;
+      });
+    }, 15000);
+    return () => window.clearInterval(id);
+  }, [parentOpen]);
 
   const handleSelectDeck = useCallback((deckId: string) => {
     setScopeKind('deck');
@@ -128,10 +228,9 @@ export function App() {
     (semId: SemesterId) => {
       let next: SemesterId[];
       if (scopeKind !== 'grade') {
-        // Switching from themed deck directly to the tapped semester
         next = [semId];
       } else if (selectedSemesters.includes(semId)) {
-        if (selectedSemesters.length === 1) return; // keep at least one semester
+        if (selectedSemesters.length === 1) return;
         next = selectedSemesters.filter((s) => s !== semId);
       } else {
         next = [...selectedSemesters, semId];
@@ -171,6 +270,25 @@ export function App() {
     }
   }, []);
 
+  /**
+   * Automatically switches to 写字表 in the 笔顺/学写字 (dojo) section,
+   * and 识字表 in the other 3 sections (选拼音, 打拼音, 拼汉字).
+   */
+  const handleSelectTab = useCallback(
+    (nextTab: QuestTab) => {
+      if (activeTab !== nextTab) playTileTap();
+      setActiveTab(nextTab);
+      const autoMode: CurriculumListMode = nextTab === 'dojo' ? 'write' : 'read';
+      setCurriculumMode(autoMode);
+      try {
+        window.localStorage.setItem(CURRICULUM_MODE_KEY, autoMode);
+      } catch {
+        // Ignore
+      }
+    },
+    [activeTab]
+  );
+
   const persistProgressUpdate = useCallback(
     (updater: (prev: UserProgress) => UserProgress) => {
       setProgress((prev) => {
@@ -198,6 +316,13 @@ export function App() {
           totalForged: isCorrect ? prev.totalForged + 1 : prev.totalForged,
         };
       });
+    },
+    [persistProgressUpdate]
+  );
+
+  const handleRecordMistake = useCallback(
+    (event: MistakeEventInput) => {
+      persistProgressUpdate((prev) => appendMistakeRecord(prev, event));
     },
     [persistProgressUpdate]
   );
@@ -256,7 +381,6 @@ export function App() {
   const handleRecordDojoChar = useCallback(
     (char: string, totalMistakes: number) => {
       persistProgressUpdate((prev) => {
-        // 0-2 mistakes across 3 reps = strong boost; 3-6 mistakes = solid boost; >6 = gentle boost
         const weight = totalMistakes <= 2 ? 1.4 : totalMistakes <= 6 ? 1.0 : 0.65;
         return updateCharMastery(prev, char, 'writing', true, weight);
       });
@@ -282,6 +406,30 @@ export function App() {
     });
     return newlyUnlocked;
   }, []);
+
+  const handleChangeDailyGoal = useCallback(
+    (nextGoal: number) => {
+      persistProgressUpdate((prev) => ({
+        ...prev,
+        dailyGoalChars: nextGoal,
+      }));
+    },
+    [persistProgressUpdate]
+  );
+
+  const handleStartBonusDailyBatch = useCallback(() => {
+    playTileTap();
+    const fresh = generateBalancedDailyPlan({
+      deck: sourceDeck,
+      mastery: progress.mastery,
+      mistakes: progress.mistakes,
+      targetCount: progress.dailyGoalChars,
+      round: dailyPlan.round + 1,
+      excludeChars: dailyPlan.chars,
+    });
+    setDailyPlan(fresh);
+    saveStoredDailyPlan(fresh);
+  }, [sourceDeck, progress.mastery, progress.mistakes, progress.dailyGoalChars, dailyPlan]);
 
   const handleCreateCustomDeck = useCallback((newDeck: Deck) => {
     setCustomDecks((prev) => {
@@ -323,12 +471,25 @@ export function App() {
     );
   }, [progress]);
 
+  const todayKey = getTodayDateString();
+  const todayLog = progress.dailyLogs[todayKey];
+  const todayCompletedCount = todayLog?.completedChars.length ?? 0;
+  const todayMinutes = Math.floor((todayLog?.activeSeconds ?? 0) / 60);
+  const dailyCheckInStreak = useMemo(
+    () => computeDailyCheckInStreak(progress.dailyLogs),
+    [progress.dailyLogs]
+  );
+
+  const reviewCount = dailyPlan.reviewChars.length;
+  const freshCount = Math.max(0, dailyDeck.entries.length - reviewCount);
+  const goalReached = todayCompletedCount >= dailyPlan.targetCount;
+
   return (
-    <div className="flex min-h-screen flex-col text-slate-900">
+    <div className="flex min-h-screen flex-col text-[#3D2C2E]">
       <Header
         decks={allDecks}
         scopeKind={scopeKind}
-        activeDeck={activeDeck}
+        activeDeck={sourceDeck}
         activeDeckId={activeDeckId}
         selectedSemesters={selectedSemesters}
         curriculumMode={curriculumMode}
@@ -338,60 +499,94 @@ export function App() {
         onChangeCurriculumMode={handleChangeCurriculumMode}
         unlockedBadgeCount={progress.unlockedBadges.length}
         totalXp={totalXp}
-        bestStreak={progress.bestTypingStreak}
+        dailyCheckInStreak={dailyCheckInStreak}
+        todayMinutes={todayMinutes}
+        todayCompletedCount={todayCompletedCount}
+        dailyGoalChars={dailyPlan.targetCount}
         onOpenParentDashboard={() => setParentOpen(true)}
       />
 
-      {/* 4 Quest Mode Navigation Tabs (58px+ tactile game tabs) */}
+      {/* Balanced 10–15 Min Daily Mission Banner (Warm Storybook Style) */}
+      <div className="mx-auto mt-3.5 w-full max-w-5xl px-4 sm:px-6">
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2.5 rounded-3xl border-2 px-4 py-2.5 text-xs font-black shadow-2xs ${
+            goalReached
+              ? 'border-[#2EC4B6] bg-[#E6FAF7] text-[#147A70]'
+              : 'border-[#F0E3D0] bg-[#FFFDF8] text-[#5C4749]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <CalendarCheck2
+              className={`h-4 w-4 shrink-0 ${
+                goalReached ? 'text-[#2EC4B6]' : 'text-[#FF6B6B]'
+              }`}
+            />
+            <span>
+              {goalReached
+                ? `🎉 今日任务已达标（已练 ${todayCompletedCount} 字）！`
+                : `今日 10–15 分钟精选（${scopeKind === 'grade' ? (curriculumMode === 'write' ? '写字表' : '识字表') : '拓展词库'}）：共 ${dailyDeck.entries.length} 字`}
+            </span>
+            <span className="rounded-xl bg-[#FFF3E8] px-2.5 py-0.5 text-[11px] text-[#DC6B23]">
+              错题复习 {reviewCount}
+            </span>
+            <span className="rounded-xl bg-[#EAF6FF] px-2.5 py-0.5 text-[11px] text-[#3282B8]">
+              今日新字 {freshCount}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="inline-flex items-center gap-1 rounded-xl bg-[#FFF6D6] px-2.5 py-1 text-[11px] font-black text-[#8A5A00]">
+              <Clock className="h-3.5 w-3.5 text-[#D99300]" />
+              今日 {todayMinutes} 分钟
+            </span>
+            {sourceDeck.entries.length > dailyDeck.entries.length && (
+              <button
+                type="button"
+                onClick={handleStartBonusDailyBatch}
+                title="换一批新的每日精选汉字"
+                className="inline-flex items-center gap-1 rounded-xl border-2 border-[#F0E3D0] bg-white px-2.5 py-1 text-[11px] font-black text-[#7D6B6E] hover:bg-[#FFF9EE] cursor-pointer"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>换一批</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* 4 Warm Storybook Tactile Mode Tabs */}
       <nav
         aria-label="练习模式"
-        className="mx-auto mt-4 w-full max-w-5xl px-4 sm:px-6"
+        className="mx-auto mt-3 w-full max-w-5xl px-4 sm:px-6"
       >
-        <div className="forge-card grid grid-cols-2 gap-2.5 rounded-3xl border-2 border-slate-200/80 bg-white/95 p-2.5 sm:grid-cols-4">
+        <div className="duo-card grid grid-cols-2 gap-2.5 rounded-[28px] p-2.5 sm:grid-cols-4">
           {QUEST_TABS.map((tab) => {
-            const Icon = tab.icon;
             const isActive = activeTab === tab.id;
             const activeColors: Record<QuestTab, string> = {
-              synthesizer: 'border-indigo-700 bg-indigo-600 text-white shadow-sm',
-              typing: 'border-orange-600 bg-orange-500 text-white shadow-sm',
-              forge: 'border-amber-600 bg-amber-400 text-slate-950 shadow-sm',
-              dojo: 'border-emerald-700 bg-emerald-600 text-white shadow-sm',
-            };
-            const inactiveIconColors: Record<QuestTab, string> = {
-              synthesizer: 'text-indigo-500',
-              typing: 'text-orange-500',
-              forge: 'text-amber-500',
-              dojo: 'text-emerald-600',
+              synthesizer: 'border-[#3282B8] bg-[#4EA8DE] text-white',
+              typing: 'border-[#DC6B23] bg-[#FF8C42] text-white',
+              forge: 'border-[#7B52B0] bg-[#9B72CF] text-white',
+              dojo: 'border-[#1E9B8F] bg-[#2EC4B6] text-white',
             };
             return (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`forge-btn flex min-h-[60px] items-center justify-center gap-2.5 rounded-2xl border-b-4 px-3.5 py-2.5 text-left cursor-pointer ${
+                onClick={() => handleSelectTab(tab.id)}
+                className={`duo-btn flex min-h-[64px] items-center justify-center gap-2.5 rounded-2xl border-2 border-b-[5px] px-3.5 py-2 text-left cursor-pointer ${
                   isActive
                     ? activeColors[tab.id]
-                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    : 'border-[#F0E3D0] border-b-[#E0CEB5] bg-[#FFFDF8] text-[#5C4749] hover:bg-[#FFF6E5]'
                 }`}
               >
-                <Icon
-                  className={`h-5 w-5 shrink-0 ${
-                    isActive
-                      ? tab.id === 'forge'
-                        ? 'text-slate-950'
-                        : 'text-white'
-                      : inactiveIconColors[tab.id]
-                  }`}
-                />
+                <span className="text-2xl leading-none" aria-hidden="true">
+                  {tab.emoji}
+                </span>
                 <div className="flex flex-col leading-tight">
-                  <span className="text-sm font-black">{tab.zhTitle}</span>
+                  <span className="text-base font-black">{tab.zhTitle}</span>
                   <span
-                    className={`text-[11px] font-bold ${
-                      isActive
-                        ? tab.id === 'forge'
-                          ? 'text-slate-900/80'
-                          : 'text-white/85'
-                        : 'text-slate-400'
+                    className={`text-xs font-bold ${
+                      isActive ? 'text-white/90' : 'text-[#9E8B8D]'
                     }`}
                   >
                     {tab.title}
@@ -403,37 +598,56 @@ export function App() {
         </div>
       </nav>
 
-      {/* Active Quest Workspace */}
+      {/* Active Quest Workspace — uses Today's Balanced 10-15 min Deck! */}
       <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col px-4 py-4 sm:px-6">
         {activeTab === 'synthesizer' && (
           <PinyinSynthesizer
-            deck={activeDeck}
+            deck={dailyDeck}
             mastery={progress.mastery}
             onRecordResult={handleRecordPinyin}
+            onRecordMistake={handleRecordMistake}
+            onStartBonusBatch={
+              sourceDeck.entries.length > dailyDeck.entries.length
+                ? handleStartBonusDailyBatch
+                : undefined
+            }
           />
         )}
 
         {activeTab === 'typing' && (
           <PinyinTypingQuest
-            deck={activeDeck}
+            deck={dailyDeck}
             progress={progress}
             onTypingResult={handleTypingResult}
+            onRecordMistake={handleRecordMistake}
+            onStartBonusBatch={
+              sourceDeck.entries.length > dailyDeck.entries.length
+                ? handleStartBonusDailyBatch
+                : undefined
+            }
           />
         )}
 
         {activeTab === 'forge' && (
           <ComponentForge
-            deck={activeDeck}
+            deck={dailyDeck}
             mastery={progress.mastery}
             onRecordWriting={handleRecordWriting}
+            onRecordMistake={handleRecordMistake}
+            onStartBonusBatch={
+              sourceDeck.entries.length > dailyDeck.entries.length
+                ? handleStartBonusDailyBatch
+                : undefined
+            }
           />
         )}
 
         {activeTab === 'dojo' && (
           <WritingDojo
-            deck={activeDeck}
+            deck={dailyDeck}
             mastery={progress.mastery}
             onRecordDojoChar={handleRecordDojoChar}
+            onRecordMistake={handleRecordMistake}
             onCompleteSession={handleCompleteDojoSession}
           />
         )}
@@ -443,8 +657,12 @@ export function App() {
         isOpen={parentOpen}
         onClose={() => setParentOpen(false)}
         allDecks={scopeKind === 'grade' ? [elementaryDeck, ...allDecks] : allDecks}
-        activeDeckId={activeDeck.id}
+        activeDeckId={sourceDeck.id}
         progress={progress}
+        dailyPlan={dailyPlan}
+        dailyCheckInStreak={dailyCheckInStreak}
+        onChangeDailyGoal={handleChangeDailyGoal}
+        onRefreshDailyPlan={handleStartBonusDailyBatch}
         onCreateCustomDeck={handleCreateCustomDeck}
         onDeleteCustomDeck={handleDeleteCustomDeck}
         onSelectDeck={handleSelectDeck}

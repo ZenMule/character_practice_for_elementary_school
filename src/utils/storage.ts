@@ -1,4 +1,14 @@
-import { BadgeDef, CharMastery, Deck, UserProgress } from '../types';
+import {
+  BadgeDef,
+  CharMastery,
+  DailyStudyDay,
+  Deck,
+  MistakeCategory,
+  MistakeRecord,
+  QuestTab,
+  UserProgress,
+} from '../types';
+import { createMistakeRecord, getTodayDateString } from './mistakes';
 
 const PROGRESS_KEY = 'hanzi_forge_progress_v1';
 const CUSTOM_DECKS_KEY = 'hanzi_forge_custom_decks_v1';
@@ -56,6 +66,10 @@ const DEFAULT_PROGRESS: UserProgress = {
   bestTimedScore: 0,
   totalForged: 0,
   dojoSessionsCompleted: 0,
+  dailyGoalChars: 12,
+  mistakes: [],
+  mistakeCounts: {},
+  dailyLogs: {},
 };
 
 export function createEmptyMastery(): CharMastery {
@@ -66,6 +80,23 @@ export function createEmptyMastery(): CharMastery {
     writingScore: 0,
     writingAttempts: 0,
     writingCorrect: 0,
+  };
+}
+
+function getOrCreateTodayLog(dailyLogs: Record<string, DailyStudyDay>): DailyStudyDay {
+  const today = getTodayDateString();
+  const existing = dailyLogs[today];
+  if (existing) {
+    return {
+      ...existing,
+      completedChars: Array.isArray(existing.completedChars) ? existing.completedChars : [],
+    };
+  }
+  return {
+    date: today,
+    activeSeconds: 0,
+    completedChars: [],
+    mistakesCount: 0,
   };
 }
 
@@ -80,6 +111,13 @@ export function loadProgress(): UserProgress {
       ...parsed,
       mastery: parsed.mastery ?? {},
       unlockedBadges: Array.isArray(parsed.unlockedBadges) ? parsed.unlockedBadges : [],
+      dailyGoalChars:
+        typeof parsed.dailyGoalChars === 'number' && parsed.dailyGoalChars >= 5
+          ? parsed.dailyGoalChars
+          : 12,
+      mistakes: Array.isArray(parsed.mistakes) ? parsed.mistakes : [],
+      mistakeCounts: parsed.mistakeCounts ?? {},
+      dailyLogs: parsed.dailyLogs ?? {},
     };
   } catch {
     return DEFAULT_PROGRESS;
@@ -96,10 +134,8 @@ export function saveProgress(progress: UserProgress): void {
 }
 
 /**
- * Updates either `pinyin` or `writing` mastery for a single character.
- * Smooth mastery curve:
- * - Correct answer boosts score (+25 early, tapering smoothly toward 100)
- * - Mistake gently nudges score (-12, floor 0) so kids stay motivated
+ * Updates either `pinyin` or `writing` mastery for a single character,
+ * and records daily completed characters when answered correctly.
  */
 export function updateCharMastery(
   current: UserProgress,
@@ -133,12 +169,95 @@ export function updateCharMastery(
     }
   }
 
+  const today = getTodayDateString();
+  const todayLog = getOrCreateTodayLog(current.dailyLogs);
+  let nextDailyLogs = current.dailyLogs;
+
+  if (isCorrect && char && !todayLog.completedChars.includes(char)) {
+    nextDailyLogs = {
+      ...current.dailyLogs,
+      [today]: {
+        ...todayLog,
+        completedChars: [...todayLog.completedChars, char],
+      },
+    };
+  }
+
   return {
     ...current,
     mastery: {
       ...current.mastery,
       [char]: nextChar,
     },
+    dailyLogs: nextDailyLogs,
+  };
+}
+
+/**
+ * Appends a categorized mistake record for parent diagnostics and increments today's mistake counter.
+ */
+export function appendMistakeRecord(
+  current: UserProgress,
+  params: {
+    char: string;
+    word: string;
+    targetPinyin: string;
+    mode: QuestTab;
+    category: MistakeCategory;
+    expected: string;
+    actual: string;
+  }
+): UserProgress {
+  const record: MistakeRecord = createMistakeRecord(params);
+  const nextMistakes = [record, ...current.mistakes].slice(0, 250);
+  const nextCounts = {
+    ...current.mistakeCounts,
+    [params.category]: (current.mistakeCounts[params.category] ?? 0) + 1,
+  };
+
+  const today = getTodayDateString();
+  const todayLog = getOrCreateTodayLog(current.dailyLogs);
+
+  return {
+    ...current,
+    mistakes: nextMistakes,
+    mistakeCounts: nextCounts,
+    dailyLogs: {
+      ...current.dailyLogs,
+      [today]: {
+        ...todayLog,
+        mistakesCount: todayLog.mistakesCount + 1,
+      },
+    },
+  };
+}
+
+/**
+ * Adds active study seconds to today's study log (keeping recent 60 days).
+ */
+export function addTodayActiveSeconds(current: UserProgress, secondsDelta: number): UserProgress {
+  if (secondsDelta <= 0) return current;
+  const today = getTodayDateString();
+  const todayLog = getOrCreateTodayLog(current.dailyLogs);
+  const nextLogs: Record<string, DailyStudyDay> = {
+    ...current.dailyLogs,
+    [today]: {
+      ...todayLog,
+      activeSeconds: todayLog.activeSeconds + secondsDelta,
+    },
+  };
+
+  // Prune logs older than 60 entries to keep localStorage compact
+  const keys = Object.keys(nextLogs).sort();
+  if (keys.length > 60) {
+    for (const oldKey of keys.slice(0, keys.length - 60)) {
+      delete nextLogs[oldKey];
+    }
+  }
+
+  return {
+    ...current,
+    dailyLogs: nextLogs,
   };
 }
 

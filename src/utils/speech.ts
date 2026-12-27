@@ -3,12 +3,102 @@ import { NEURAL_AUDIO_MANIFEST } from '../data/audioManifest';
 const PREFERRED_VOICE_KEY = 'hanzi_forge_preferred_voice_v1';
 const USE_NEURAL_AUDIO_KEY = 'hanzi_forge_use_neural_audio_v1';
 
-let activeAudioEl: HTMLAudioElement | null = null;
-const audioBufferCache = new Map<string, HTMLAudioElement>();
+let playbackToken = 0;
+
+// Web Audio API state (reliable across iOS Safari PWA, Android, macOS, Windows, and Service Workers)
+let sharedAudioCtx: AudioContext | null = null;
+let audioCtxUnlocked = false;
+let activeBufferSource: AudioBufferSourceNode | null = null;
+const decodedBufferCache = new Map<string, AudioBuffer>();
+const inFlightDecodes = new Map<string, Promise<AudioBuffer>>();
+
+// Single reusable HTMLAudioElement fallback (avoids iOS multi-element gesture locks)
+let sharedAudioEl: HTMLAudioElement | null = null;
+
+// Web Speech API state (prevents Chrome/Safari GC drops and cancel/speak race bugs)
+let activeUtterance: SpeechSynthesisUtterance | null = null;
+let pendingSpeakTimer: number | null = null;
+let speechWatchdogTimer: number | null = null;
+
+export function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (sharedAudioCtx) return sharedAudioCtx;
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctor) return null;
+  try {
+    sharedAudioCtx = new Ctor();
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function getAudioContext(): AudioContext | null {
+  return getSharedAudioContext();
+}
 
 /**
- * Scores a browser SpeechSynthesisVoice so Natural/Neural/Enhanced/Premium
- * Mainland Mandarin voices rank well above basic compact system voices.
+ * Unlocks Web Audio on the first user tap/keypress so iOS Safari and mobile PWAs
+ * allow playback even after async fetch/decode or stroke-completion callbacks.
+ */
+function unlockAudioPlayback(): void {
+  if (typeof window === 'undefined') return;
+
+  // On iOS 17+, request 'playback' audio session so sounds still play if the side Silent switch is on
+  try {
+    const nav = navigator as Navigator & { audioSession?: { type: string } };
+    if (nav.audioSession && nav.audioSession.type !== 'playback') {
+      nav.audioSession.type = 'playback';
+    }
+  } catch {
+    // Ignore unsupported browsers
+  }
+
+  const ctx = getAudioContext();
+  if (ctx) {
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {
+        // Will retry on next gesture
+      });
+    }
+    if (!audioCtxUnlocked) {
+      try {
+        const silent = ctx.createBuffer(1, 1, 22050);
+        const src = ctx.createBufferSource();
+        src.buffer = silent;
+        src.connect(ctx.destination);
+        src.start(0);
+        audioCtxUnlocked = true;
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
+  // Warm up browser voice list early
+  if ('speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.getVoices();
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+if (typeof window !== 'undefined') {
+  const gestureOpts: AddEventListenerOptions = { capture: true, passive: true };
+  window.addEventListener('pointerdown', unlockAudioPlayback, gestureOpts);
+  window.addEventListener('touchstart', unlockAudioPlayback, gestureOpts);
+  window.addEventListener('keydown', unlockAudioPlayback, gestureOpts);
+}
+
+/**
+ * Scores a browser SpeechSynthesisVoice.
+ * Strongly prefers LOCAL on-device Mainland Mandarin voices (`localService: true`)
+ * because remote/cloud voices (like Chrome's "Google 普通话") frequently hang or
+ * fail silently in mainland China and offline.
  */
 function scoreVoice(voice: SpeechSynthesisVoice): number {
   const lang = voice.lang.toLowerCase();
@@ -16,28 +106,42 @@ function scoreVoice(voice: SpeechSynthesisVoice): number {
   let score = 0;
 
   if (lang === 'zh-cn' || lang === 'cmn-hans-cn') {
-    score += 100;
+    score += 120;
   } else if (lang.startsWith('zh-hans') || lang.startsWith('cmn')) {
-    score += 80;
+    score += 90;
   } else if (lang.startsWith('zh')) {
     score += 40;
   } else {
     return -1;
   }
 
-  // Strongly prefer neural / natural / enhanced / premium voices
-  if (name.includes('natural')) score += 60;
-  if (name.includes('neural')) score += 60;
-  if (name.includes('premium')) score += 55;
-  if (name.includes('enhanced')) score += 50;
-  if (name.includes('xiaoxiao') || name.includes('yunxi') || name.includes('xiaoyi')) score += 45;
-  if (name.includes('google') && name.includes('普通话')) score += 40;
-  if (name.includes('online')) score += 25;
-  if (name.includes('compact')) score -= 35;
+  // Strongly prefer reliable on-device local voices over remote cloud voices
+  if (voice.localService) {
+    score += 120;
+  } else {
+    score -= 80;
+  }
 
-  // Well-regarded macOS/iOS Mandarin voices
-  if (name.includes('tingting') || name.includes('ting-ting')) score += 10;
-  if (name.includes('lili') || name.includes('yu-shu') || name.includes('meijia')) score += 10;
+  // Prefer higher-quality local voices when available
+  if (name.includes('premium')) score += 50;
+  if (name.includes('enhanced')) score += 45;
+  if (name.includes('natural')) score += 35;
+  if (name.includes('neural')) score += 35;
+  if (name.includes('tingting') || name.includes('ting-ting')) score += 25;
+  if (
+    name.includes('yushu') ||
+    name.includes('yu-shu') ||
+    name.includes('lili') ||
+    name.includes('li-mu') ||
+    name.includes('huihui') ||
+    name.includes('yaoyao') ||
+    name.includes('kangkang') ||
+    name.includes('xiaoxiao') ||
+    name.includes('yunxi')
+  ) {
+    score += 15;
+  }
+  if (name.includes('compact')) score -= 25;
 
   return score;
 }
@@ -88,35 +192,173 @@ export function hasNeuralClip(text: string): boolean {
   return Boolean(NEURAL_AUDIO_MANIFEST[text]);
 }
 
-function stopCurrentPlayback(): void {
-  if (activeAudioEl) {
-    try {
-      activeAudioEl.pause();
-      activeAudioEl.currentTime = 0;
-    } catch {
-      // Ignore
-    }
-    activeAudioEl = null;
+function clearSpeechTimers(): void {
+  if (pendingSpeakTimer !== null) {
+    window.clearTimeout(pendingSpeakTimer);
+    pendingSpeakTimer = null;
   }
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      // Ignore
-    }
+  if (speechWatchdogTimer !== null) {
+    window.clearTimeout(speechWatchdogTimer);
+    speechWatchdogTimer = null;
   }
 }
 
-function pickBestChineseVoice(overrideURI?: string): SpeechSynthesisVoice | null {
+/**
+ * Stops active audio playback. Returns true if Web Speech was actively busy
+ * and had to be canceled (so callers can avoid Chrome/Safari cancel+speak races).
+ */
+function stopCurrentPlayback(): boolean {
+  clearSpeechTimers();
+
+  if (activeBufferSource) {
+    try {
+      activeBufferSource.onended = null;
+      activeBufferSource.stop();
+      activeBufferSource.disconnect();
+    } catch {
+      // Ignore already-stopped source
+    }
+    activeBufferSource = null;
+  }
+
+  if (sharedAudioEl) {
+    try {
+      sharedAudioEl.pause();
+      if (sharedAudioEl.readyState >= 1) {
+        sharedAudioEl.currentTime = 0;
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  let canceledSpeech = false;
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+        canceledSpeech = true;
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  activeUtterance = null;
+  return canceledSpeech;
+}
+
+function pickBestChineseVoice(
+  overrideURI?: string,
+  localOnly = false
+): SpeechSynthesisVoice | null {
   const ranked = getChineseVoices();
   if (!ranked.length) return null;
 
-  const targetURI = overrideURI ?? getPreferredVoiceURI();
-  if (targetURI) {
-    const exact = ranked.find((v) => v.voiceURI === targetURI);
-    if (exact) return exact;
+  if (!localOnly) {
+    const targetURI = overrideURI ?? getPreferredVoiceURI();
+    if (targetURI) {
+      const exact = ranked.find((v) => v.voiceURI === targetURI);
+      if (exact) return exact;
+    }
   }
+
+  if (localOnly) {
+    return ranked.find((v) => v.localService) ?? null;
+  }
+
   return ranked[0];
+}
+
+function speakUtteranceInternal(
+  text: string,
+  rate: number,
+  token: number,
+  voice: SpeechSynthesisVoice | null,
+  allowRetry: boolean
+): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  if (token !== playbackToken) return;
+
+  const synth = window.speechSynthesis;
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = 'zh-CN';
+  utterance.rate = rate;
+  // Keep pitch neutral (1.0) so Mandarin tone contours remain accurate
+  utterance.pitch = 1.0;
+  if (voice) {
+    utterance.voice = voice;
+  }
+
+  let started = false;
+  let finished = false;
+
+  const triggerFallback = () => {
+    if (!allowRetry || finished || token !== playbackToken) return;
+    finished = true;
+    clearSpeechTimers();
+    try {
+      if (synth.speaking || synth.pending) synth.cancel();
+    } catch {
+      // Ignore
+    }
+    // Retry once using a guaranteed local voice (or system default zh-CN if none listed)
+    const localVoice = pickBestChineseVoice(undefined, true);
+    const nextVoice = localVoice && localVoice.voiceURI !== voice?.voiceURI ? localVoice : null;
+    pendingSpeakTimer = window.setTimeout(() => {
+      pendingSpeakTimer = null;
+      speakUtteranceInternal(text, rate, token, nextVoice, false);
+    }, 60);
+  };
+
+  utterance.onstart = () => {
+    started = true;
+    if (speechWatchdogTimer !== null) {
+      window.clearTimeout(speechWatchdogTimer);
+      speechWatchdogTimer = null;
+    }
+  };
+
+  utterance.onend = () => {
+    finished = true;
+    clearSpeechTimers();
+    if (activeUtterance === utterance) {
+      activeUtterance = null;
+    }
+  };
+
+  utterance.onerror = (ev) => {
+    const errCode = (ev as SpeechSynthesisErrorEvent).error;
+    if (errCode === 'canceled' || errCode === 'interrupted') {
+      finished = true;
+      clearSpeechTimers();
+      return;
+    }
+    triggerFallback();
+  };
+
+  // Hold strong reference to prevent premature GC in Chrome & Safari
+  activeUtterance = utterance;
+
+  try {
+    if (synth.paused) {
+      synth.resume();
+    }
+    synth.speak(utterance);
+  } catch {
+    triggerFallback();
+    return;
+  }
+
+  // Watchdog: if a remote/cloud or wedged voice fails to start within 900ms, auto-recover
+  if (allowRetry) {
+    speechWatchdogTimer = window.setTimeout(() => {
+      speechWatchdogTimer = null;
+      if (!started && !finished && token === playbackToken) {
+        triggerFallback();
+      }
+    }, 900);
+  }
 }
 
 export function speakWithWebSpeech(
@@ -127,28 +369,141 @@ export function speakWithWebSpeech(
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     return false;
   }
-  try {
-    stopCurrentPlayback();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = 'zh-CN';
-    utterance.rate = rate;
-    // Keep pitch neutral (1.0) so Mandarin tone contours remain accurate
-    utterance.pitch = 1.0;
-    const voice = pickBestChineseVoice(overrideVoiceURI);
-    if (voice) {
-      utterance.voice = voice;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+
+  const token = ++playbackToken;
+  const canceledBusySpeech = stopCurrentPlayback();
+  const voice = pickBestChineseVoice(overrideVoiceURI, false);
+
+  if (canceledBusySpeech) {
+    // Small tick after cancel() prevents Chrome & Safari from dropping the new utterance
+    pendingSpeakTimer = window.setTimeout(() => {
+      pendingSpeakTimer = null;
+      speakUtteranceInternal(trimmed, rate, token, voice, true);
+    }, 55);
+  } else {
+    // Synchronous speak inside user gesture (critical for iOS Safari)
+    speakUtteranceInternal(trimmed, rate, token, voice, true);
+  }
+  return true;
+}
+
+function decodeAudioArrayBuffer(
+  ctx: AudioContext,
+  arrayBuffer: ArrayBuffer
+): Promise<AudioBuffer> {
+  // Slice buffer to avoid detached-buffer issues on Safari
+  const copy = arrayBuffer.slice(0);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onOk = (buf: AudioBuffer) => {
+      if (!settled) {
+        settled = true;
+        resolve(buf);
+      }
+    };
+    const onErr = (err: unknown) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+    try {
+      const maybePromise = ctx.decodeAudioData(copy, onOk, onErr);
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then(onOk, onErr);
+      }
+    } catch (err) {
+      onErr(err);
     }
-    window.speechSynthesis.speak(utterance);
-    return true;
+  });
+}
+
+async function loadDecodedClip(ctx: AudioContext, clipUrl: string): Promise<AudioBuffer> {
+  const cached = decodedBufferCache.get(clipUrl);
+  if (cached) return cached;
+
+  let pending = inFlightDecodes.get(clipUrl);
+  if (!pending) {
+    pending = fetch(clipUrl)
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.arrayBuffer();
+      })
+      .then((buf) => decodeAudioArrayBuffer(ctx, buf))
+      .then((decoded) => {
+        decodedBufferCache.set(clipUrl, decoded);
+        inFlightDecodes.delete(clipUrl);
+        return decoded;
+      })
+      .catch((err) => {
+        inFlightDecodes.delete(clipUrl);
+        throw err;
+      });
+    inFlightDecodes.set(clipUrl, pending);
+  }
+  return pending;
+}
+
+function playDecodedBuffer(
+  ctx: AudioContext,
+  buffer: AudioBuffer,
+  rate: number,
+  token: number
+): void {
+  if (token !== playbackToken) return;
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.playbackRate.value = rate < 0.85 ? 0.9 : 1.0;
+  source.connect(ctx.destination);
+  source.onended = () => {
+    if (activeBufferSource === source) {
+      activeBufferSource = null;
+    }
+  };
+  activeBufferSource = source;
+  source.start(0);
+}
+
+function playViaFallbackAudioElement(
+  clipUrl: string,
+  fallbackText: string,
+  rate: number,
+  token: number
+): void {
+  if (typeof Audio === 'undefined') {
+    speakWithWebSpeech(fallbackText, rate);
+    return;
+  }
+  try {
+    if (!sharedAudioEl) {
+      sharedAudioEl = new Audio();
+      sharedAudioEl.preload = 'auto';
+    }
+    const el = sharedAudioEl;
+    el.pause();
+    el.src = clipUrl;
+    el.playbackRate = rate < 0.85 ? 0.9 : 1.0;
+    const playPromise = el.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        if (token === playbackToken) {
+          speakWithWebSpeech(fallbackText, rate);
+        }
+      });
+    }
   } catch {
-    return false;
+    if (token === playbackToken) {
+      speakWithWebSpeech(fallbackText, rate);
+    }
   }
 }
 
 /**
- * Plays Mandarin audio using pre-generated neural MP3 clips first (zero latency,
- * studio-clear tones, offline-ready), falling back smoothly to the highest-ranked
- * browser SpeechSynthesis voice for custom parent-added words.
+ * Plays Mandarin audio using pre-generated neural MP3 clips via Web Audio API first
+ * (immune to iOS Safari <audio> Range/SW issues and zero latency once cached),
+ * falling back cleanly to a shared <audio> element or local Web Speech voice.
  */
 export function speakChinese(text: string, rate = 0.9): boolean {
   const trimmed = text.trim();
@@ -158,29 +513,45 @@ export function speakChinese(text: string, rate = 0.9): boolean {
   const baseUrl = import.meta.env.BASE_URL || './';
   const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
   const clipUrl = rawClipUrl ? `${normalizedBase}${rawClipUrl.replace(/^\//, '')}` : '';
-  if (clipUrl && isNeuralAudioEnabled() && typeof Audio !== 'undefined') {
-    try {
-      stopCurrentPlayback();
-      let audio = audioBufferCache.get(clipUrl);
-      if (!audio) {
-        audio = new Audio(clipUrl);
-        audio.preload = 'auto';
-        audioBufferCache.set(clipUrl, audio);
+
+  if (clipUrl && isNeuralAudioEnabled()) {
+    const token = ++playbackToken;
+    stopCurrentPlayback();
+
+    const ctx = getAudioContext();
+    if (ctx) {
+      // Resume synchronously inside the user gesture before any await
+      const resumePromise =
+        ctx.state === 'suspended' ? ctx.resume().catch(() => {}) : Promise.resolve();
+
+      const cached = decodedBufferCache.get(clipUrl);
+      if (cached && ctx.state === 'running') {
+        try {
+          playDecodedBuffer(ctx, cached, rate, token);
+          return true;
+        } catch {
+          // Fall through to async path
+        }
       }
-      audio.currentTime = 0;
-      audio.playbackRate = rate < 0.85 ? 0.9 : 1.0;
-      activeAudioEl = audio;
-      const playPromise = audio.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        playPromise.catch(() => {
-          // Graceful fallback to Web Speech if audio clip fails to load/play
-          speakWithWebSpeech(trimmed, rate);
+
+      Promise.all([resumePromise, loadDecodedClip(ctx, clipUrl)])
+        .then(([, decoded]) => {
+          if (token !== playbackToken) return;
+          if (ctx.state === 'suspended') {
+            return ctx.resume().then(() => playDecodedBuffer(ctx, decoded, rate, token));
+          }
+          playDecodedBuffer(ctx, decoded, rate, token);
+        })
+        .catch(() => {
+          if (token === playbackToken) {
+            playViaFallbackAudioElement(clipUrl, trimmed, rate, token);
+          }
         });
-      }
       return true;
-    } catch {
-      // Fallback below
     }
+
+    playViaFallbackAudioElement(clipUrl, trimmed, rate, token);
+    return true;
   }
 
   return speakWithWebSpeech(trimmed, rate);

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'hanzi-forge-v1';
+const CACHE_NAME = 'hanzi-forge-v2';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting());
@@ -18,6 +18,10 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
 
+  // Never intercept Range requests (iOS Safari <audio> probes with Range: bytes=0-1
+  // and silently fails playback if a Service Worker returns a cached 200 OK response).
+  if (request.headers.has('range')) return;
+
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
@@ -35,7 +39,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static assets, stroke JSONs, and neural MP3s: cache-first, populate cache on miss
+  // Static assets, stroke JSONs, and Web Audio fetch() MP3s: cache-first
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;

@@ -224,8 +224,9 @@ export const WHOLE_SYLLABLES: readonly string[] = [
 const WHOLE_SYLLABLE_SET = new Set<string>(WHOLE_SYLLABLES);
 
 /**
- * The 21 true Mandarin initials (声母) plus zero-initial (∅ 零声母).
- * Per 《汉语拼音方案》, y and w are orthographic glide markers, not initials.
+ * The 21 true Mandarin initials (声母).
+ * Per 《汉语拼音方案》, y and w are orthographic syllable-boundary letters (隔音字母),
+ * NOT initials, so they are strictly excluded from ALL_INITIALS.
  */
 export const ALL_INITIALS: string[] = [
   'b', 'p', 'm', 'f',
@@ -234,7 +235,6 @@ export const ALL_INITIALS: string[] = [
   'j', 'q', 'x',
   'zh', 'ch', 'sh', 'r',
   'z', 'c', 's',
-  ZERO_INITIAL,
 ];
 
 export const ALL_FINALS: string[] = [
@@ -261,6 +261,7 @@ const ZERO_INITIAL_SYLLABLE_TO_FINAL: Record<string, string> = {
   yan: 'ian',
   yang: 'iang',
   yong: 'iong',
+  yo: 'io',
   // ü-group (yu-)
   yu: 'ü',
   yue: 'üe',
@@ -278,6 +279,52 @@ const ZERO_INITIAL_SYLLABLE_TO_FINAL: Record<string, string> = {
   weng: 'ueng',
 };
 
+interface YwRewriteSpec {
+  starter: 'y' | 'w';
+  tail: string;
+  vowelGroup: 'i' | 'u' | 'ü';
+  tailChoices: [string, string, string, string];
+  ruleSummary: string;
+}
+
+/**
+ * Exact 《汉语拼音方案》 zero-initial orthographic rewrite specs for all i/u/ü-starting syllables.
+ * y and w are orthographic starters (隔音字母), NEVER initials (声母).
+ */
+const YW_REWRITE_SPECS: Record<string, YwRewriteSpec> = {
+  // i-group: add y before i/in/ing
+  yi: { starter: 'y', tail: 'i', vowelGroup: 'i', tailChoices: ['i', 'in', 'ing', 'u'], ruleSummary: '无声母拼写：i 前面加 y → yi' },
+  yin: { starter: 'y', tail: 'in', vowelGroup: 'i', tailChoices: ['in', 'ing', 'en', 'n'], ruleSummary: '无声母拼写：in 前面加 y → yin' },
+  ying: { starter: 'y', tail: 'ing', vowelGroup: 'i', tailChoices: ['ing', 'in', 'eng', 'ng'], ruleSummary: '无声母拼写：ing 前面加 y → ying' },
+  // i-group: replace i with y
+  ya: { starter: 'y', tail: 'a', vowelGroup: 'i', tailChoices: ['a', 'ia', 'ao', 'an'], ruleSummary: '无声母拼写：ia 改写开头 i → y + a = ya' },
+  ye: { starter: 'y', tail: 'e', vowelGroup: 'i', tailChoices: ['e', 'ie', 'ei', 'ue'], ruleSummary: '无声母拼写：ie 改写开头 i → y + e = ye' },
+  yao: { starter: 'y', tail: 'ao', vowelGroup: 'i', tailChoices: ['ao', 'iao', 'ou', 'ai'], ruleSummary: '无声母拼写：iao 改写开头 i → y + ao = yao' },
+  you: { starter: 'y', tail: 'ou', vowelGroup: 'i', tailChoices: ['ou', 'iu', 'uo', 'ao'], ruleSummary: '无声母拼写：iu 改写成 y + ou = you' },
+  yan: { starter: 'y', tail: 'an', vowelGroup: 'i', tailChoices: ['an', 'ian', 'ang', 'en'], ruleSummary: '无声母拼写：ian 改写开头 i → y + an = yan' },
+  yang: { starter: 'y', tail: 'ang', vowelGroup: 'i', tailChoices: ['ang', 'iang', 'an', 'ong'], ruleSummary: '无声母拼写：iang 改写开头 i → y + ang = yang' },
+  yong: { starter: 'y', tail: 'ong', vowelGroup: 'i', tailChoices: ['ong', 'iong', 'eng', 'ing'], ruleSummary: '无声母拼写：iong 改写开头 i → y + ong = yong' },
+  yo: { starter: 'y', tail: 'o', vowelGroup: 'i', tailChoices: ['o', 'uo', 'ou', 'e'], ruleSummary: '无声母拼写：io 改写开头 i → y + o = yo' },
+
+  // u-group: add w before u
+  wu: { starter: 'w', tail: 'u', vowelGroup: 'u', tailChoices: ['u', 'ou', 'uo', 'ü'], ruleSummary: '无声母拼写：u 前面加 w → wu' },
+  // u-group: replace u with w
+  wa: { starter: 'w', tail: 'a', vowelGroup: 'u', tailChoices: ['a', 'ua', 'ai', 'an'], ruleSummary: '无声母拼写：ua 改写开头 u → w + a = wa' },
+  wo: { starter: 'w', tail: 'o', vowelGroup: 'u', tailChoices: ['o', 'uo', 'ou', 'e'], ruleSummary: '无声母拼写：uo 改写开头 u → w + o = wo' },
+  wai: { starter: 'w', tail: 'ai', vowelGroup: 'u', tailChoices: ['ai', 'uai', 'ei', 'an'], ruleSummary: '无声母拼写：uai 改写开头 u → w + ai = wai' },
+  wei: { starter: 'w', tail: 'ei', vowelGroup: 'u', tailChoices: ['ei', 'ui', 'ie', 'ai'], ruleSummary: '无声母拼写：ui 改写成 w + ei = wei' },
+  wan: { starter: 'w', tail: 'an', vowelGroup: 'u', tailChoices: ['an', 'uan', 'ang', 'en'], ruleSummary: '无声母拼写：uan 改写开头 u → w + an = wan' },
+  wen: { starter: 'w', tail: 'en', vowelGroup: 'u', tailChoices: ['en', 'un', 'eng', 'in'], ruleSummary: '无声母拼写：un 改写成 w + en = wen' },
+  wang: { starter: 'w', tail: 'ang', vowelGroup: 'u', tailChoices: ['ang', 'uang', 'an', 'eng'], ruleSummary: '无声母拼写：uang 改写开头 u → w + ang = wang' },
+  weng: { starter: 'w', tail: 'eng', vowelGroup: 'u', tailChoices: ['eng', 'ueng', 'ong', 'en'], ruleSummary: '无声母拼写：ueng 改写开头 u → w + eng = weng' },
+
+  // ü-group: add y + drop dots
+  yu: { starter: 'y', tail: 'u', vowelGroup: 'ü', tailChoices: ['u', 'ü', 'i', 'ou'], ruleSummary: '无声母拼写：ü 前面加 y 去掉两点 → yu' },
+  yue: { starter: 'y', tail: 'ue', vowelGroup: 'ü', tailChoices: ['ue', 'üe', 'ie', 'uo'], ruleSummary: '无声母拼写：üe 前面加 y 去掉两点 → yue' },
+  yuan: { starter: 'y', tail: 'uan', vowelGroup: 'ü', tailChoices: ['uan', 'üan', 'an', 'ian'], ruleSummary: '无声母拼写：üan 前面加 y 去掉两点 → yuan' },
+  yun: { starter: 'y', tail: 'un', vowelGroup: 'ü', tailChoices: ['un', 'ün', 'in', 'en'], ruleSummary: '无声母拼写：ün 前面加 y 去掉两点 → yun' },
+};
+
 /**
  * Inverse map for live synthesis preview: ∅ + true final -> standard Pinyin spelling.
  */
@@ -292,6 +339,7 @@ const ZERO_INITIAL_FINAL_TO_SPELLING: Record<string, string> = {
   ian: 'yan',
   iang: 'yang',
   iong: 'yong',
+  io: 'yo',
   ü: 'yu',
   üe: 'yue',
   üan: 'yuan',
@@ -307,6 +355,8 @@ const ZERO_INITIAL_FINAL_TO_SPELLING: Record<string, string> = {
   ueng: 'weng',
 };
 
+export type SyllableKind = 'regular' | 'whole' | 'pure_vowel' | 'yw_rewrite';
+
 export interface AnalyzedPinyin {
   char: string;
   word: string;
@@ -314,8 +364,13 @@ export interface AnalyzedPinyin {
   wordPinyins: string[];
   marked: string;
   plain: string;
+  syllableKind: SyllableKind;
   isWholeSyllable: boolean; // true for zhi/chi/shi/ri/zi/ci/si and special syllable er
-  wholeSyllable: string | null; // e.g. 'zhi', 'zi', 'er', or null if decomposable
+  wholeSyllable: string | null; // e.g. 'zhi', 'zi', 'er', or null if not whole
+  ywStarter: 'y' | 'w' | null; // orthographic y/w for i/u/ü zero-initial syllables (NOT an initial!)
+  ywTail: string | null; // rewritten orthographic tail after y/w (e.g. 'ang' in wang, 'ei' in wei)
+  ywVowelGroup: 'i' | 'u' | 'ü' | null;
+  ywRuleSummary: string | null;
   initial: string; // '' for whole syllables; '∅' for zero-initial syllables like àn, yu, wan
   surfaceFinal: string; // '' for whole syllables; e.g. 'üe' in xue, 'ü' in lü
   underlyingFinal: string; // '' for whole syllables; e.g. 'üe' in xue, 'ü' in lü
@@ -326,75 +381,93 @@ export interface AnalyzedPinyin {
 }
 
 /**
- * Confusion-pair map for Initials (声母) so the Synthesizer board
- * specifically exercises real phonological distinctions 7-year-olds mix up.
+ * Tight phonological & visual confusion sets for Initials (声母).
+ * Only includes genuinely confusable initials (e.g. flat vs retroflex zh/z,
+ * n/l, f/h, mirror shapes b/d/p/q, aspiration pairs) — no unrelated padding.
  */
 const INITIAL_CONFUSIONS: Record<string, string[]> = {
-  b: ['p', 'd', 'm', 'f', 't', 'g'],
-  p: ['b', 'q', 't', 'm', 'f', 'k'],
-  m: ['n', 'b', 'p', 'f', 'l', ZERO_INITIAL],
-  f: ['h', 'b', 'p', 'm', 't', ZERO_INITIAL],
-  d: ['t', 'b', 'n', 'l', 'g', 'z'],
-  t: ['d', 'p', 'k', 'q', 'n', 'l'],
-  n: ['l', 'm', 'r', 'd', 't', 'zh'],
-  l: ['n', 'r', 'd', 't', 'm', ZERO_INITIAL],
-  g: ['k', 'h', 'd', 'j', 'zh', 'b'],
-  k: ['g', 'h', 't', 'q', 'ch', 'p'],
-  h: ['f', 'k', 'g', 'x', 'sh', ZERO_INITIAL],
-  j: ['q', 'x', 'zh', 'z', 'g', ZERO_INITIAL],
-  q: ['j', 'x', 'ch', 'c', 'p', 'k'],
-  x: ['sh', 's', 'q', 'j', 'h', ZERO_INITIAL],
-  zh: ['z', 'ch', 'sh', 'j', 'r', 'd'],
-  ch: ['c', 'zh', 'sh', 'q', 'k', 't'],
-  sh: ['s', 'zh', 'ch', 'x', 'r', 'h'],
-  r: ['l', 'n', 'zh', 'sh', 'z', ZERO_INITIAL],
-  z: ['zh', 'c', 's', 'j', 'd', 'r'],
-  c: ['ch', 'z', 's', 'q', 't', 'k'],
-  s: ['sh', 'z', 'c', 'x', 'f', 'h'],
-  [ZERO_INITIAL]: ['j', 'q', 'x', 'l', 'n', 'h', 'r', 'f', 'm'],
+  b: ['p', 'd', 'm'],
+  p: ['b', 'q', 't'],
+  m: ['n', 'b', 'f'],
+  f: ['h', 'p', 'b'],
+  d: ['t', 'b', 'l'],
+  t: ['d', 'p', 'k'],
+  n: ['l', 'm', 'r'],
+  l: ['n', 'r', 'd'],
+  g: ['k', 'h', 'd'],
+  k: ['g', 'h', 't'],
+  h: ['f', 'k', 'g'],
+  j: ['q', 'x', 'zh'],
+  q: ['j', 'x', 'p'],
+  x: ['sh', 's', 'q'],
+  zh: ['z', 'ch', 'sh'],
+  ch: ['c', 'zh', 'sh'],
+  sh: ['s', 'zh', 'ch'],
+  r: ['l', 'n', 'zh'],
+  z: ['zh', 'c', 's'],
+  c: ['ch', 'z', 's'],
+  s: ['sh', 'z', 'c'],
+  [ZERO_INITIAL]: ['j', 'x', 'l'],
 };
 
 /**
- * Confusion-pair map for Finals (韵母) targeting front/back nasals,
- * iu/ui, uo/ou, u/ü, ie/ei, etc.
+ * Tight phonological & visual confusion sets for Finals (韵母).
+ * Targets real Mandarin learner confusions: front/back nasals (an/ang, en/eng, in/ing),
+ * visual swaps (iu/ui, ei/ie, uo/ou), u/ü pairs, and compound glides.
  */
 const FINAL_CONFUSIONS: Record<string, string[]> = {
-  a: ['ai', 'ao', 'an', 'ia', 'ua', 'e'],
-  o: ['uo', 'ou', 'ao', 'e', 'ong', 'u'],
-  e: ['o', 'ei', 'ie', 'en', 'eng', 'a'],
-  i: ['ü', 'u', 'ei', 'ie', 'in', 'ui'],
-  u: ['ü', 'ou', 'uo', 'ui', 'un', 'i'],
-  ü: ['u', 'i', 'ui', 'üe', 'ün', 'iu'],
-  ai: ['ei', 'ao', 'an', 'uai', 'ui', 'a'],
-  ei: ['ie', 'ai', 'ui', 'en', 'eng', 'i'],
-  ui: ['iu', 'ei', 'ai', 'un', 'uo', 'uai'],
-  ao: ['ou', 'iao', 'ai', 'uo', 'an', 'ang'],
-  ou: ['uo', 'ao', 'iu', 'u', 'ong', 'o'],
-  iu: ['ui', 'ou', 'iao', 'ie', 'u', 'ü'],
-  ie: ['ei', 'üe', 'ia', 'iu', 'ian', 'e'],
-  ue: ['ie', 'uo', 'ui', 'uan', 'un', 'ei'],
-  üe: ['ie', 'uo', 'ui', 'ü', 'ün', 'ei'],
-  an: ['ang', 'en', 'uan', 'ian', 'ai', 'ao'],
-  en: ['eng', 'in', 'an', 'un', 'ei', 'ing'],
-  in: ['ing', 'en', 'eng', 'ian', 'un', 'i'],
-  un: ['ui', 'en', 'in', 'uan', 'ong', 'eng'],
-  ün: ['un', 'in', 'ü', 'ing', 'en', 'üe'],
-  ang: ['an', 'eng', 'uang', 'iang', 'ong', 'ao'],
-  eng: ['en', 'ing', 'ang', 'ong', 'in', 'un'],
-  ing: ['in', 'eng', 'en', 'iang', 'iong', 'ong'],
-  ong: ['eng', 'ang', 'iong', 'ou', 'un', 'uo'],
-  ia: ['ie', 'ua', 'iao', 'ian', 'a', 'ai'],
-  iao: ['ao', 'iu', 'ian', 'iang', 'ia', 'ou'],
-  ian: ['in', 'an', 'iang', 'uan', 'iao', 'ie'],
-  iang: ['ang', 'ian', 'ing', 'uang', 'iong', 'iao'],
-  iong: ['ong', 'ing', 'iang', 'eng', 'iu', 'un'],
-  ua: ['uo', 'ia', 'uai', 'uan', 'uang', 'a'],
-  uo: ['ou', 'o', 'ua', 'ui', 'ue', 'ao'],
-  uai: ['ai', 'ui', 'uan', 'ua', 'uang', 'ei'],
-  uan: ['an', 'un', 'uang', 'ian', 'uai', 'ua'],
-  uang: ['ang', 'uan', 'iang', 'ong', 'ua', 'uai'],
-  ueng: ['eng', 'ong', 'uang', 'un', 'uo', 'ang'],
-  üan: ['uan', 'ian', 'an', 'ün', 'üe', 'un'],
+  a: ['o', 'ai', 'an'],
+  o: ['uo', 'ou', 'e'],
+  e: ['o', 'ei', 'ie'],
+  i: ['ü', 'ei', 'in'],
+  u: ['ü', 'ou', 'uo'],
+  ü: ['u', 'i', 'üe'],
+  ai: ['ei', 'ao', 'an'],
+  ei: ['ie', 'ai', 'ui'],
+  ui: ['iu', 'ei', 'un'],
+  ao: ['ou', 'ai', 'iao'],
+  ou: ['uo', 'ao', 'iu'],
+  iu: ['ui', 'ou', 'ie'],
+  ie: ['ei', 'üe', 'ia'],
+  ue: ['ie', 'uo', 'ui'],
+  üe: ['ie', 'uo', 'ü'],
+  an: ['ang', 'en', 'ai'],
+  en: ['eng', 'in', 'an'],
+  in: ['ing', 'en', 'eng'],
+  un: ['ui', 'ün', 'en'],
+  ün: ['un', 'in', 'ü'],
+  ang: ['an', 'eng', 'ong'],
+  eng: ['en', 'ing', 'ong'],
+  ing: ['in', 'eng', 'iong'],
+  ong: ['eng', 'iong', 'ou'],
+  ia: ['ie', 'ua', 'iao'],
+  iao: ['ao', 'iu', 'ian'],
+  ian: ['iang', 'in', 'an'],
+  iang: ['ian', 'ang', 'ing'],
+  iong: ['ong', 'ing', 'iang'],
+  ua: ['uo', 'ia', 'uai'],
+  uo: ['ou', 'o', 'ua'],
+  uai: ['ai', 'ui', 'ua'],
+  uan: ['uang', 'an', 'üan'],
+  uang: ['uan', 'ang', 'iang'],
+  ueng: ['eng', 'ong', 'uang'],
+  üan: ['uan', 'ian', 'ün'],
+  yo: ['o', 'uo', 'ou'],
+  io: ['o', 'uo', 'ou'],
+};
+
+/**
+ * Confusable whole-syllable groups (flat vs retroflex & er/ri).
+ */
+const WHOLE_SYLLABLE_CONFUSIONS: Record<string, string[]> = {
+  zhi: ['zi', 'chi', 'shi'],
+  chi: ['ci', 'zhi', 'shi'],
+  shi: ['si', 'zhi', 'chi'],
+  ri: ['er', 'zhi', 'shi'],
+  zi: ['zhi', 'ci', 'si'],
+  ci: ['chi', 'zi', 'si'],
+  si: ['shi', 'zi', 'ci'],
+  er: ['ri', 'zhi', 'zi'],
 };
 
 const TONE_MARKS: Record<string, [string, string, string, string]> = {
@@ -442,21 +515,33 @@ export function applyToneToSyllable(plainSyllable: string, tone: number): string
 }
 
 /**
- * Combines user-selected [Initial] + [Final] + [Tone] into a surface Pinyin preview string,
- * applying both zero-initial y-/w- orthography (∅ + ü -> yu, ∅ + uan -> wan, etc.)
- * and j/q/x + ü -> u dot-dropping rules automatically.
+ * Combines user-selected parts into a surface Pinyin preview string:
+ * - Whole syllable + tone (e.g. zhi + 1 -> zhī)
+ * - y/w rewrite starter + tail + tone (e.g. w + ang + 2 -> wáng)
+ * - Pure vowel final + tone (e.g. an + 1 -> ān)
+ * - True initial + final + tone (with j/q/x + ü dot-dropping)
  */
 export function synthesizePinyinPreview(
   initial: string | null,
   final: string | null,
   tone: number | null,
-  wholeSyllable: string | null = null
+  wholeSyllable: string | null = null,
+  ywStarter: string | null = null,
+  ywTail: string | null = null
 ): string {
   if (wholeSyllable) {
     if (tone && tone >= 1 && tone <= 4) {
       return applyToneToSyllable(wholeSyllable, tone);
     }
     return wholeSyllable;
+  }
+  if (ywStarter || ywTail) {
+    const combined = `${ywStarter ?? ''}${ywTail ?? ''}`;
+    if (!combined) return '···';
+    if (tone && tone >= 1 && tone <= 4 && ywTail) {
+      return applyToneToSyllable(combined, tone);
+    }
+    return combined;
   }
   if (!initial && !final) return '···';
   const isZero = initial === ZERO_INITIAL;
@@ -568,12 +653,16 @@ export function analyzeEntryPinyin(
 
   const isWholeSyllable = WHOLE_SYLLABLE_SET.has(plain);
   const wholeSyllable = isWholeSyllable ? plain : null;
+  const ywSpec = !isWholeSyllable ? YW_REWRITE_SPECS[plain] ?? null : null;
 
   let initial = '';
   let surfaceFinal = '';
   let underlyingFinal = '';
+  let syllableKind: SyllableKind = 'regular';
 
-  if (!isWholeSyllable) {
+  if (isWholeSyllable) {
+    syllableKind = 'whole';
+  } else {
     // Treat y and w as orthographic zero-initial markers (零声母), not true initials (声母)
     const isZeroInitial = rawInitial === '' || rawInitial === 'y' || rawInitial === 'w';
     initial = isZeroInitial ? ZERO_INITIAL : rawInitial;
@@ -582,7 +671,9 @@ export function analyzeEntryPinyin(
       const mappedFinal = ZERO_INITIAL_SYLLABLE_TO_FINAL[plain] ?? plain;
       surfaceFinal = mappedFinal;
       underlyingFinal = mappedFinal;
+      syllableKind = ywSpec ? 'yw_rewrite' : 'pure_vowel';
     } else {
+      syllableKind = 'regular';
       surfaceFinal = plain.slice(rawInitial.length);
       underlyingFinal = plainItem?.final || surfaceFinal;
       // Normalize j/q/x + u/ue/uan/un to their true ü-series finals for consistency in the tray
@@ -623,8 +714,13 @@ export function analyzeEntryPinyin(
     wordPinyins: markedAll.map((item) => item.pinyin),
     marked,
     plain,
+    syllableKind,
     isWholeSyllable,
     wholeSyllable,
+    ywStarter: ywSpec?.starter ?? null,
+    ywTail: ywSpec?.tail ?? null,
+    ywVowelGroup: ywSpec?.vowelGroup ?? null,
+    ywRuleSummary: ywSpec?.ruleSummary ?? null,
     initial,
     surfaceFinal,
     underlyingFinal,
@@ -672,60 +768,149 @@ function deterministicShuffle<T>(arr: T[], seedStr: string): T[] {
 }
 
 /**
- * Builds a focused 10-button choice bank of Initials containing the target initial
- * plus its closest phonological confusion pairs.
- * When targetInitial is '' (for whole syllables), builds a plausible distractor set.
+ * Builds a focused choice bank of ONLY the target true Initial (from the 21 initials)
+ * plus its most easily confusable counterparts.
+ * Returns [] for whole syllables and zero-initial syllables (pure_vowel / yw_rewrite).
  */
-export function buildInitialChoices(targetInitial: string, seed: string, count = 10): string[] {
-  const set = new Set<string>();
-  if (targetInitial) {
-    set.add(targetInitial);
-    const confusions = INITIAL_CONFUSIONS[targetInitial] ?? [];
-    for (const c of confusions) {
-      if (set.size >= count) break;
-      set.add(c);
-    }
-  } else {
-    for (const d of ['zh', 'ch', 'sh', 'r', 'z', 'c', 's', 'j', 'q', ZERO_INITIAL]) {
-      if (set.size >= count) break;
-      set.add(d);
-    }
-  }
-  for (const fallback of ALL_INITIALS) {
-    if (fallback === ZERO_INITIAL && targetInitial !== ZERO_INITIAL && targetInitial !== '') continue;
-    if (set.size >= count) break;
-    set.add(fallback);
+export function buildInitialChoices(
+  analyzed: AnalyzedPinyin,
+  seed: string
+): string[] {
+  if (analyzed.syllableKind !== 'regular') return [];
+
+  const set = new Set<string>([analyzed.initial]);
+  for (const c of INITIAL_CONFUSIONS[analyzed.initial] ?? []) {
+    set.add(c);
   }
   return deterministicShuffle(Array.from(set), `init-${seed}`);
 }
 
 /**
- * Builds a focused 10-button choice bank of Finals containing the target surface final
- * plus its closest phonological confusion pairs (e.g. in vs ing, u vs ü, iu vs ui).
- * When targetSurfaceFinal is '' (for whole syllables), builds a plausible distractor set.
+ * Builds a focused choice bank of ONLY the target Final plus its most
+ * easily confusable counterparts.
+ * Returns [] for whole syllables and y/w rewrite syllables.
  */
-export function buildFinalChoices(targetSurfaceFinal: string, seed: string, count = 10): string[] {
-  const set = new Set<string>();
-  if (targetSurfaceFinal) {
-    set.add(targetSurfaceFinal);
-    const confusions = FINAL_CONFUSIONS[targetSurfaceFinal] ?? [];
-    for (const c of confusions) {
-      if (c === 'ue' || c === 'er') continue;
-      if (set.size >= count) break;
-      set.add(c);
-    }
-  } else {
-    for (const d of ['i', 'e', 'ei', 'ie', 'u', 'ü', 'in', 'ing', 'en', 'eng']) {
-      if (set.size >= count) break;
-      set.add(d);
-    }
+export function buildFinalChoices(
+  analyzed: AnalyzedPinyin,
+  seed: string
+): string[] {
+  if (analyzed.syllableKind !== 'regular' && analyzed.syllableKind !== 'pure_vowel') {
+    return [];
   }
-  const commonPool = ['a', 'e', 'i', 'u', 'ü', 'ai', 'ei', 'ui', 'ao', 'ou', 'iu', 'ie', 'an', 'en', 'in', 'ang', 'eng', 'ing', 'uo', 'uan'];
-  for (const fallback of commonPool) {
-    if (set.size >= count) break;
-    set.add(fallback);
+
+  const set = new Set<string>([analyzed.surfaceFinal]);
+  const confusions = FINAL_CONFUSIONS[analyzed.surfaceFinal] ?? ['o', 'e', 'ou'];
+  for (const c of confusions) {
+    if (c === 'ue' || c === 'er') continue;
+    set.add(c);
   }
   return deterministicShuffle(Array.from(set), `fin-${seed}`);
+}
+
+/**
+ * Generates a specific, 1st-grade-friendly coaching tip when a child picks a
+ * zero-initial rewrite trap (e.g. picking 'u' instead of 'w', or 'uang' instead of 'ang').
+ */
+export function getYwCoachingMessage(
+  analyzed: AnalyzedPinyin,
+  triedStarter: string | null,
+  triedTail: string | null
+): string | null {
+  if (analyzed.syllableKind !== 'yw_rewrite') return null;
+
+  if (triedStarter && triedStarter !== analyzed.ywStarter) {
+    if (triedStarter === 'u' && analyzed.ywStarter === 'w') {
+      return '前面没有声母时，不能直接用 u 开头，要把「u」改写成「w」哦！';
+    }
+    if (triedStarter === 'i' && analyzed.ywStarter === 'y') {
+      return '前面没有声母时，不能直接用 i 开头，要把「i」改写成「y」（或在前面加 y）哦！';
+    }
+    if (triedStarter === 'ü' && analyzed.ywStarter === 'y') {
+      return '前面没有声母时，「ü」前面要加「y」并去掉两点哦！';
+    }
+    return `听听读音，这个无声母音节要用「${analyzed.ywStarter}」开头哦！`;
+  }
+
+  if (triedTail && triedTail !== analyzed.ywTail) {
+    if (triedTail.includes('ü')) {
+      return '小 ü 见到大 y 要擦掉眼泪去掉两点，选不带点的那个！';
+    }
+    if (
+      (analyzed.ywStarter === 'w' && ['ua', 'uo', 'uai', 'uan', 'uang', 'ueng'].includes(triedTail)) ||
+      (analyzed.ywStarter === 'y' && ['ia', 'ie', 'iao', 'ian', 'iang', 'iong'].includes(triedTail))
+    ) {
+      return `已经把开头改写成「${analyzed.ywStarter}」啦，不用再重复写 ${analyzed.ywVowelGroup}，选后面的部分就行！`;
+    }
+    if (triedTail === 'ui' && analyzed.ywTail === 'ei') {
+      return 'ui 前面没有声母时，要展开写作「w + ei = wei」哦！';
+    }
+    if (triedTail === 'un' && analyzed.ywTail === 'en') {
+      return 'un 前面没有声母时，要展开写作「w + en = wen」哦！';
+    }
+    if (triedTail === 'iu' && analyzed.ywTail === 'ou') {
+      return 'iu 前面没有声母时，要展开写作「y + ou = you」哦！';
+    }
+    if ((triedTail === 'n' || triedTail === 'ng') && (analyzed.ywTail === 'in' || analyzed.ywTail === 'ing')) {
+      return 'in、ing 前面加 y 时要保留字母 i，选「in」或「ing」哦！';
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Builds the 4-button orthographic starter choices for i/u/ü zero-initial syllables
+ * (y/w plus the un-rewritten i/u/ü traps). NEVER labeled or mixed with initials (声母).
+ */
+export function buildYwStarterChoices(
+  analyzed: AnalyzedPinyin,
+  seed: string
+): string[] {
+  if (analyzed.syllableKind !== 'yw_rewrite' || !analyzed.ywStarter) {
+    return [];
+  }
+  const pool =
+    analyzed.ywVowelGroup === 'ü'
+      ? ['y', 'ü', 'w', 'u']
+      : analyzed.ywVowelGroup === 'u'
+      ? ['w', 'u', 'y', 'i']
+      : ['y', 'i', 'w', 'u'];
+  return deterministicShuffle(pool, `yw-start-${seed}`);
+}
+
+/**
+ * Builds the 4-button orthographic tail choices after y/w for i/u/ü zero-initial syllables
+ * (includes the exact rewrite target + key traps like forgetting to drop i/u or ü dots).
+ */
+export function buildYwTailChoices(
+  analyzed: AnalyzedPinyin,
+  seed: string
+): string[] {
+  if (analyzed.syllableKind !== 'yw_rewrite' || !analyzed.ywTail) {
+    return [];
+  }
+  const spec = YW_REWRITE_SPECS[analyzed.plain];
+  const pool = spec ? [...spec.tailChoices] : [analyzed.ywTail, 'a', 'e', 'o'];
+  return deterministicShuffle(pool, `yw-tail-${seed}`);
+}
+
+/**
+ * Builds a focused choice bank of confusable whole-recognition / special syllables.
+ * Strictly returns choices ONLY when the target itself is a whole syllable
+ * (zhi, chi, shi, ri, zi, ci, si, er); returns [] for all other characters.
+ */
+export function buildWholeSyllableChoices(
+  analyzed: AnalyzedPinyin,
+  seed: string
+): string[] {
+  if (!analyzed.isWholeSyllable || !analyzed.wholeSyllable) {
+    return [];
+  }
+  const set = new Set<string>([analyzed.wholeSyllable]);
+  for (const c of WHOLE_SYLLABLE_CONFUSIONS[analyzed.wholeSyllable] ?? []) {
+    set.add(c);
+  }
+  return deterministicShuffle(Array.from(set), `whole-${seed}`);
 }
 
 /**
